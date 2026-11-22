@@ -64,6 +64,9 @@ func (h *tungoHandler) Init(md md.Metadata) (err error) {
 	ctx, cancel := context.WithCancel(context.Background())
 	h.mu.Lock()
 	h.cancel = cancel
+	// Init starts a new lifecycle on this instance: clear the flag a previous
+	// Close set, otherwise the next Handle would close its own stack at once.
+	h.closed = false
 	h.mu.Unlock()
 
 	if h.options.Observer != nil {
@@ -169,6 +172,9 @@ func (h *tungoHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
 		h.mu.Unlock()
 		// Close ran while the stack was being created: this stack was never
 		// published, so release it here instead of waiting on it forever.
+		// stack.Close does not stop the link endpoint (see Close), so waiting is
+		// only safe because this call owns conn: the deferred conn.Close below
+		// releases the link endpoint's blocked read as soon as we return.
 		stack.Close()
 		return nil
 	}
@@ -181,6 +187,13 @@ func (h *tungoHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
 }
 
 // Close implements io.Closer interface.
+//
+// Close stops the stack, but gvisor's Stack.Close does not stop the link
+// endpoint: the link endpoint has to be halted through its own mechanism, here
+// by closing the device conn it reads from. Close therefore does not close the
+// device, and Handle can stay parked in stack.Wait after Close has returned.
+// The caller (the listener/service tearing the handler down) owns the device
+// conn and must close it to unblock Handle.
 func (h *tungoHandler) Close() error {
 	h.mu.Lock()
 	s := h.stack

@@ -19,26 +19,6 @@ import (
 // io.Closer; both halves of that shape must stay intact.
 var _ io.Closer = (*tungoHandler)(nil)
 
-// deviceConn is a net.Conn that reports the first read the stack performs.
-// The link endpoint reads from the device as soon as it is attached, which is
-// the only side effect of Handle that a test can observe without touching the
-// stack pointer Handle publishes.
-type deviceConn struct {
-	net.Conn
-
-	readOnce sync.Once
-	read     chan struct{}
-}
-
-func newDeviceConn(c net.Conn) *deviceConn {
-	return &deviceConn{Conn: c, read: make(chan struct{})}
-}
-
-func (c *deviceConn) Read(p []byte) (int, error) {
-	c.readOnce.Do(func() { close(c.read) })
-	return c.Conn.Read(p)
-}
-
 func newTestHandler(t *testing.T) *tungoHandler {
 	t.Helper()
 
@@ -60,30 +40,60 @@ func tunContext() context.Context {
 	return ictx.ContextWithMetadata(context.Background(), md)
 }
 
+// waitForStack polls the handler through its own lock until Handle has
+// published the stack, and fails the test if that does not happen within
+// timeout. Polling instead of sleeping is what makes the race test below
+// deterministic: with a fixed sleep a loaded machine can reach Close before the
+// publish, both Closes then see a nil stack, and the test would pass through
+// the "already closed" branch without ever exercising the pointer pair it
+// exists to guard.
+func waitForStack(t *testing.T, h *tungoHandler, timeout time.Duration) {
+	t.Helper()
+
+	deadline := time.Now().Add(timeout)
+	for {
+		h.mu.Lock()
+		published := h.stack != nil
+		h.mu.Unlock()
+		if published {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("Handle did not publish the stack within %s", timeout)
+		}
+		time.Sleep(time.Millisecond)
+	}
+}
+
 // TestHandlerCloseRacesHandle closes the handler while Handle is bringing the
 // stack up: the pointer writes/reads must be synchronized, Close must be
 // idempotent, and Handle must return.
 func TestHandlerCloseRacesHandle(t *testing.T) {
+	// The net.Pipe pair is the tun device. Handle owns the device end and closes
+	// it on return (defer conn.Close). The peer end is closed explicitly further
+	// down -- not deferred -- because closing it is what makes the link
+	// endpoint's read fail and lets Handle leave stack.Wait before this test
+	// waits on it; a deferred close would only run afterwards.
 	device, peer := net.Pipe()
-	defer peer.Close()
 
-	conn := newDeviceConn(device)
 	h := newTestHandler(t)
 
 	done := make(chan error, 1)
 	go func() {
-		done <- h.Handle(tunContext(), conn)
+		done <- h.Handle(tunContext(), device)
 	}()
 
-	select {
-	case <-conn.read:
-	case <-time.After(5 * time.Second):
-		t.Fatal("the stack never started reading from the device")
-	}
+	waitForStack(t, h, 5*time.Second)
 
-	// The read above happens while core.CreateStack is still running, so give
-	// Handle a moment to publish the stack before closing.
-	time.Sleep(100 * time.Millisecond)
+	// The poll above proves the stack was published, hence that Handle took the
+	// publish branch rather than the "already closed" one. It must also still be
+	// parked in stack.Wait: a returned Handle here would mean Close no longer
+	// races with the pointer pair this test guards.
+	select {
+	case err := <-done:
+		t.Fatalf("Handle returned before Close although the stack was published: %v", err)
+	default:
+	}
 
 	// Both closes may land concurrently: exactly one must release the stack and
 	// both must report success.
@@ -140,7 +150,7 @@ func TestHandlerCloseBeforeHandle(t *testing.T) {
 
 	done := make(chan error, 1)
 	go func() {
-		done <- h.Handle(tunContext(), newDeviceConn(device))
+		done <- h.Handle(tunContext(), device)
 	}()
 
 	select {
