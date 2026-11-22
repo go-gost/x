@@ -72,12 +72,7 @@ func (d *tunDevice) Close() error {
 	return d.dev.Close()
 }
 
-func (l *tunListener) createTunDevice() (dev io.ReadWriteCloser, name string, err error) {
-	ifce, err := tun.CreateTUN(l.md.config.Name, l.md.config.MTU)
-	if err != nil {
-		return
-	}
-
+func newTunDevice(ifce tun.Device) (dev io.ReadWriteCloser, err error) {
 	batchSize := ifce.BatchSize()
 
 	rbufs := make([][]byte, batchSize)
@@ -92,6 +87,21 @@ func (l *tunListener) createTunDevice() (dev io.ReadWriteCloser, name string, er
 		wbufs: make([][]byte, 1),
 		rbuf:  make([]byte, maxBufSize+readOffset),
 		wbuf:  make([]byte, maxBufSize+writeOffset),
+	}
+
+	return
+}
+
+func (l *tunListener) createTunDevice() (dev io.ReadWriteCloser, name string, err error) {
+	ifce, err := tun.CreateTUN(l.md.config.Name, l.md.config.MTU)
+	if err != nil {
+		return
+	}
+
+	dev, err = newTunDevice(ifce)
+	if err != nil {
+		ifce.Close()
+		return
 	}
 	name, err = ifce.Name()
 

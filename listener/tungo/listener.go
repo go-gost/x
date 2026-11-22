@@ -93,14 +93,18 @@ func (l *tunListener) listenLoop(ready context.CancelCauseFunc) {
 				return err
 			}
 
-			itf, err := net.InterfaceByName(name)
-			if err != nil {
-				return err
+			// The device name is not always resolvable to an interface: on
+			// Android the device belongs to the host's VpnService, and the app
+			// is not guaranteed to see it in the interface list. The device is
+			// usable either way, so only the address report degrades.
+			var addrs []net.Addr
+			if itf, err := net.InterfaceByName(name); err != nil {
+				l.log.Debugf("interface %s: %v", name, err)
+			} else {
+				addrs, _ = itf.Addrs()
 			}
-
-			addrs, _ := itf.Addrs()
 			l.log.Infof("name: %s, net: %s, mtu: %d, addrs: %s",
-				itf.Name, ip, l.md.config.MTU, addrs)
+				name, ip, l.md.config.MTU, addrs)
 
 			ctx = ictx.ContextWithMetadata(ctx, mdx.NewMetadata(map[string]any{
 				"config": l.md.config,

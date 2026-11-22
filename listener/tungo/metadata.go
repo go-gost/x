@@ -17,6 +17,7 @@ const (
 
 type metadata struct {
 	config *tun_util.Config
+	fd     func() int
 	guid   string
 }
 
@@ -106,6 +107,18 @@ func (l *tunListener) parseMetadata(md mdata.Metadata) (err error) {
 	l.md.config = config
 
 	l.md.guid = mdutil.GetString(md, "guid", "tun.guid")
+
+	// A device created outside gost (the Android VpnService) arrives either as
+	// a fixed descriptor or — for an embedder, which is what the platform's own
+	// VPN is — as a provider that resolves one when each device is built.
+	if md != nil {
+		switch v := md.Get("fd").(type) {
+		case int:
+			l.md.fd = func() int { return v }
+		case func() int:
+			l.md.fd = v
+		}
+	}
 
 	return
 }
