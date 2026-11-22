@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"net"
+	"sync"
 	"time"
 
 	"github.com/go-gost/core/handler"
@@ -34,9 +35,14 @@ type tungoHandler struct {
 	md       metadata
 	stats    *stats_util.HandlerStats
 	limiter  traffic.TrafficLimiter
-	cancel   context.CancelFunc
 	recorder recorder.RecorderObject
-	stack    *stack.Stack
+
+	// mu guards the lifecycle fields below, which Close and Handle reach
+	// concurrently. It is never held across stack.Wait or stack.Close.
+	mu     sync.Mutex
+	cancel context.CancelFunc
+	stack  *stack.Stack
+	closed bool
 }
 
 func NewHandler(opts ...handler.Option) handler.Handler {
@@ -56,7 +62,9 @@ func (h *tungoHandler) Init(md md.Metadata) (err error) {
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	h.mu.Lock()
 	h.cancel = cancel
+	h.mu.Unlock()
 
 	if h.options.Observer != nil {
 		h.stats = stats_util.NewHandlerStats(h.options.Service, h.md.observerResetTraffic)
@@ -156,7 +164,16 @@ func (h *tungoHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
 		return err
 	}
 
+	h.mu.Lock()
+	if h.closed {
+		h.mu.Unlock()
+		// Close ran while the stack was being created: this stack was never
+		// published, so release it here instead of waiting on it forever.
+		stack.Close()
+		return nil
+	}
 	h.stack = stack
+	h.mu.Unlock()
 
 	stack.Wait()
 
@@ -165,11 +182,19 @@ func (h *tungoHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
 
 // Close implements io.Closer interface.
 func (h *tungoHandler) Close() error {
-	if h.cancel != nil {
-		h.cancel()
+	h.mu.Lock()
+	s := h.stack
+	cancel := h.cancel
+	h.stack = nil
+	h.cancel = nil
+	h.closed = true
+	h.mu.Unlock()
+
+	if cancel != nil {
+		cancel()
 	}
-	if h.stack != nil {
-		h.stack.Close()
+	if s != nil {
+		s.Close()
 	}
 	return nil
 }
