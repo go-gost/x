@@ -3,7 +3,6 @@
 package tungo
 
 import (
-	"errors"
 	"fmt"
 	"io"
 	"net"
@@ -23,21 +22,17 @@ const (
 // its fd arrives as the "fd" metadata. That is why nothing here goes through
 // netlink, the interface list or resolvectl.
 func (l *tunListener) createTun() (dev io.ReadWriteCloser, name string, ip net.IP, err error) {
-	if l.md.fd == nil {
-		err = errors.New("tungo: no host device fd")
+	src, err := l.deviceFD()
+	if err != nil {
 		return
 	}
 
 	// The fd belongs to the host and outlives this device, so each device reads
 	// from a copy of it: closing the device closes the copy, and a later
 	// recreate (an entrypoint restart, a reload) still has a live fd to copy.
-	// The provider waits for the VPN to come up, so a start that races it ends
-	// up with a device rather than an error.
-	src := l.md.fd()
-	if src < 0 {
-		err = errors.New("tungo: no device fd: is the host's VPN up?")
-		return
-	}
+	// The provider is expected to wait for the VPN to come up before handing
+	// over a descriptor; one that raced it hands over -1 instead, which
+	// deviceFD reports as an error.
 	fd, err := syscall.Dup(src)
 	if err != nil {
 		err = fmt.Errorf("tungo: dup device fd %d: %v", src, err)
