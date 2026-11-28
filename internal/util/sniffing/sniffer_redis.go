@@ -15,6 +15,16 @@ import (
 	xrecorder "github.com/go-gost/x/recorder"
 )
 
+const (
+	// maxRedisBulkLen mirrors Redis's default proto-max-bulk-len. Larger
+	// bulk strings are invalid per the Redis protocol.
+	maxRedisBulkLen = 512 << 20 // 512 MiB
+
+	// maxRedisMetadataLen bounds how much of a bulk string is retained for
+	// the recorder; the rest is consumed and discarded.
+	maxRedisMetadataLen = 64 << 10 // 64 KiB
+)
+
 // ParseRedisMetadata reads a single RESP message from r and populates
 // ro.Redis with the extracted command and key.
 //
@@ -85,8 +95,23 @@ func readBulkStringPayload(br *bufio.Reader) (string, error) {
 	if n < 0 {
 		return "", nil // null bulk string
 	}
-	buf := make([]byte, n)
+	if n > maxRedisBulkLen {
+		return "", fmt.Errorf("bulk string length %d exceeds limit %d", n, maxRedisBulkLen)
+	}
+
+	// Only the command and key are recorded, so keep at most
+	// maxRedisMetadataLen bytes of the value and discard the rest to keep
+	// the stream aligned. This also avoids allocating an attacker-supplied
+	// length up front.
+	keep := n
+	if keep > maxRedisMetadataLen {
+		keep = maxRedisMetadataLen
+	}
+	buf := make([]byte, keep)
 	if _, err := io.ReadFull(br, buf); err != nil {
+		return "", err
+	}
+	if _, err := br.Discard(n - keep); err != nil {
 		return "", err
 	}
 	// consume trailing \r\n
