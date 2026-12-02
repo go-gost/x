@@ -9,6 +9,7 @@ import (
 	"github.com/go-gost/core/logger"
 	"github.com/go-gost/core/resolver"
 	ctxvalue "github.com/go-gost/x/ctx"
+	ictx "github.com/go-gost/x/internal/ctx"
 )
 
 // Resolve resolves addr to a single concrete IP address. It is a thin wrapper
@@ -57,7 +58,9 @@ func ResolveAll(ctx context.Context, network, addr string, r resolver.Resolver, 
 	}
 
 	if r != nil {
-		ips, err := r.Resolve(ctx, network, host)
+		// The request context carries the destination bypass when
+		// bypass.resolved is set. Nameserver dials must not inherit it.
+		ips, err := r.Resolve(ictx.ContextWithoutDialBypass(ctx), network, host)
 		if err != nil {
 			if err == resolver.ErrInvalid {
 				return []string{addr}, nil
