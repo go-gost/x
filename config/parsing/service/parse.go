@@ -150,6 +150,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 	var limiterRefreshInterval time.Duration
 	var limiterCleanupInterval time.Duration
 	var limiterScope string
+	var bypassResolved bool
 
 	if cfg.Metadata != nil {
 		md := metadata.NewMetadata(cfg.Metadata)
@@ -167,6 +168,9 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		postUp = mdutil.GetStrings(md, parsing.MDKeyPostUp)
 		postDown = mdutil.GetStrings(md, parsing.MDKeyPostDown)
 		ignoreChain = mdutil.GetBool(md, parsing.MDKeyIgnoreChain)
+		// bypass.resolved: also check the service bypass against the resolved
+		// ip:port of every outbound connection (see resolvedBypassRouter).
+		bypassResolved = mdutil.GetBool(md, MDKeyBypassResolved)
 
 		if mdutil.GetBool(md, parsing.MDKeyEnableStats) {
 			pStats = xstats.NewStats(mdutil.GetBool(md, parsing.MDKeyObserverResetTraffic))
@@ -408,11 +412,17 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 	var h handler.Handler
 	if rf := registry.HandlerRegistry().Get(cfg.Handler.Type); rf != nil {
 		hRouter = xchain.NewRouter(routerOpts...)
+		svcBypass := xbypass.BypassGroup(bypass_parser.List(cfg.Bypass, cfg.Bypasses...)...)
+		var handlerRouter chain.Router = hRouter
+		if bypassResolved {
+			handlerRouter = &resolvedBypassRouter{Router: hRouter, bypass: svcBypass, service: cfg.Name}
+			serviceLogger.Infof("bypass.resolved: bypass re-checked against resolved destination addresses")
+		}
 		h = rf(
-			handler.RouterOption(hRouter),
+			handler.RouterOption(handlerRouter),
 			handler.AutherOption(auther),
 			handler.AuthOption(auth_parser.Info(cfg.Handler.Auth)),
-			handler.BypassOption(xbypass.BypassGroup(bypass_parser.List(cfg.Bypass, cfg.Bypasses...)...)),
+			handler.BypassOption(svcBypass),
 			handler.TLSConfigOption(tlsConfig),
 			handler.RateLimiterOption(registry.RateLimiterRegistry().Get(cfg.RLimiter)),
 			handler.TrafficLimiterOption(registry.TrafficLimiterRegistry().Get(cfg.Handler.Limiter)),
