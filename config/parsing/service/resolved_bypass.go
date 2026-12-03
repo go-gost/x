@@ -10,8 +10,8 @@ import (
 )
 
 // MDKeyBypassResolved is the service metadata key that enables re-checking the
-// service bypass against the resolved destination address of every outbound
-// connection, not only against the address the client requested.
+// service bypass against the resolved address of outbound dials and direct
+// SOCKS5 and HTTP UDP relay destinations.
 //
 //	services:
 //	- name: socks
@@ -35,5 +35,9 @@ type resolvedBypassRouter struct {
 }
 
 func (r *resolvedBypassRouter) Dial(ctx context.Context, network, address string, opts ...chain.DialOption) (net.Conn, error) {
-	return r.Router.Dial(ictx.ContextWithDialBypass(ctx, r.bypass, r.service), network, address, opts...)
+	return r.Router.Dial(r.DialBypassContext(ctx), network, address, opts...)
+}
+
+func (r *resolvedBypassRouter) DialBypassContext(ctx context.Context) context.Context {
+	return ictx.ContextWithDialBypass(ctx, r.bypass, r.service)
 }

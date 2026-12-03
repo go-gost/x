@@ -13,13 +13,17 @@ import (
 // cidrBypass is a minimal blacklist bypass: it refuses literal IPs inside nets
 // and records every address it was asked about.
 type cidrBypass struct {
-	nets []*net.IPNet
-	seen []string
+	network string
+	nets    []*net.IPNet
+	seen    []string
 }
 
 func (b *cidrBypass) IsWhitelist() bool { return false }
 
-func (b *cidrBypass) Contains(_ context.Context, _, addr string, _ ...bypass.Option) bool {
+func (b *cidrBypass) Contains(_ context.Context, network, addr string, _ ...bypass.Option) bool {
+	if b.network != "" && network != b.network {
+		return false
+	}
 	b.seen = append(b.seen, addr)
 	host, _, err := net.SplitHostPort(addr)
 	if err != nil {
@@ -35,6 +39,20 @@ func (b *cidrBypass) Contains(_ context.Context, _, addr string, _ ...bypass.Opt
 		}
 	}
 	return false
+}
+
+func TestDialBypassUDPNetwork(t *testing.T) {
+	bp := loopbackBypass()
+	bp.network = "udp"
+	ctx := ictx.ContextWithDialBypass(context.Background(), bp, "svc")
+	d := &Dialer{Log: &nopLogger{}}
+	conn, err := d.Dial(ctx, "udp4", "127.0.0.1:12345")
+	if conn != nil {
+		conn.Close()
+	}
+	if !errors.Is(err, ErrDialDenied) {
+		t.Fatalf("err = %v, want ErrDialDenied", err)
+	}
 }
 
 func loopbackBypass() *cidrBypass {

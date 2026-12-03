@@ -156,6 +156,10 @@ func (d *Dialer) dialOnce(ctx context.Context, network, addr, ifceName string, i
 	default:
 		return nil, fmt.Errorf("dial: unsupported network %s", network)
 	}
+	bypassNetwork := "tcp"
+	if strings.HasPrefix(network, "udp") {
+		bypassNetwork = "udp"
+	}
 	// Prefer the pure-Go resolver on most platforms to avoid cgo DNS
 	// lookups blocking OS threads. On Android this must NOT be forced:
 	// the pure-Go resolver reads /etc/resolv.conf, which does not exist
@@ -175,7 +179,7 @@ func (d *Dialer) dialOnce(ctx context.Context, network, addr, ifceName string, i
 			// Control after DNS, once per candidate address). Re-check the service's
 			// bypass here so a hostname can't reach an address the bypass refuses.
 			if bp, svc := ictx.DialBypassFromContext(ctx); bp != nil &&
-				bp.Contains(ctx, "tcp", address, bypass.WithService(svc)) {
+				bp.Contains(ctx, bypassNetwork, address, bypass.WithService(svc)) {
 				log.Warnf("dial %s/%s: resolved address denied by bypass (requested %s)", address, network, addr)
 				return fmt.Errorf("dial %s: %w", address, ErrDialDenied)
 			}

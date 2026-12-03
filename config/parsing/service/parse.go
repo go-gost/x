@@ -168,8 +168,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		postUp = mdutil.GetStrings(md, parsing.MDKeyPostUp)
 		postDown = mdutil.GetStrings(md, parsing.MDKeyPostDown)
 		ignoreChain = mdutil.GetBool(md, parsing.MDKeyIgnoreChain)
-		// bypass.resolved: also check the service bypass against the resolved
-		// ip:port of every outbound connection (see resolvedBypassRouter).
+		// bypass.resolved: also check the service bypass against resolved addresses.
 		bypassResolved = mdutil.GetBool(md, MDKeyBypassResolved)
 
 		if mdutil.GetBool(md, parsing.MDKeyEnableStats) {
@@ -416,7 +415,7 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		var handlerRouter chain.Router = hRouter
 		if bypassResolved {
 			handlerRouter = &resolvedBypassRouter{Router: hRouter, bypass: svcBypass, service: cfg.Name}
-			serviceLogger.Infof("bypass.resolved: bypass re-checked against resolved destination addresses")
+			serviceLogger.Infof("bypass.resolved: bypass re-checked on outbound dials and direct SOCKS5 and HTTP UDP relays")
 		}
 		h = rf(
 			handler.RouterOption(handlerRouter),
