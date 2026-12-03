@@ -31,16 +31,16 @@ the sort/display key.
 First attempt: `x/handler/tungo` gained `recorder.period` support and wrote
 interim session records while a flow ran.
 
-- `b4f69ce` implemented it (handler session recorder, sniffer sharing,
+- `a957eac` implemented it (handler session recorder, sniffer sharing,
   plain-TCP/UDP start points, netstack red/green test).
 - Reverted after the user's feedback: the live list is not wanted, and the
   recorder's report time is already the end time, so no x change is needed.
-- `870e6dd` restores `handler/tungo` byte-for-byte to its pre-feature state
+- `014660d` restores `handler/tungo` byte-for-byte to its pre-feature state
   (`git diff b4f69ce^ -- handler/tungo` is empty) and removes the test.
 
 Implementation record:
 - Date/status: 2026-12-03, implemented then reverted.
-- Repository + commits: `go-gost/x` @ `b4f69ce` (add), `870e6dd` (revert).
+- Repository + commits: `go-gost/x` @ `a957eac` (add), `014660d` (revert).
 - Final x delta for the feature: none.
 - Tests while it existed: `go test ./handler/tungo/`, `-race` on the new
   test, `./recorder/`, `./internal/util/sniffing/` — all ok; red check
@@ -96,7 +96,7 @@ Implementation record:
 
 Implementation record:
 - Date/status: 2026-12-03, done.
-- Repositories + commits: `go-gost/x` @ `870e6dd` (revert),
+- Repositories + commits: `go-gost/x` @ `014660d` (revert),
   `go-gost/wisper` @ `748a73b`.
 - Commands/results:
   - `cd x && go test ./handler/tungo/ -count=1` — ok.
