@@ -85,7 +85,32 @@ Files:
   updated-over-time ordering.
 
 Implementation record:
-- _pending_
+- Date/status: 2026-12-03, done.
+- Repository + commit: `go-gost/wisper` @ `c6e0812`.
+- Files changed: `tunnel/entrypoint/requests.go`,
+  `tunnel/entrypoint/requests_test.go`, `tunnel/entrypoint/tungo.go`,
+  `tunnel/entrypoint/tungo_test.go`, `web-src/src/api/types.ts`,
+  `web-src/src/pages/entrypoint-requests-page.ts`,
+  `web-src/src/utils/entrypoint-request.ts`,
+  `web-e2e/tests/entrypoint-tungo-requests.spec.ts`, `web/index.html`, and
+  the rebuilt `web/assets/*`.
+- Tests:
+  - `go test ./tunnel/entrypoint/ ./api/ -count=1` — ok (api ~132 s).
+  - `go vet ./tunnel/entrypoint/` — ok.
+  - `go build -o /tmp/wisper-build .` — ok.
+  - `cd web-src && npm run typecheck` — ok.
+  - `cd web-src && npx vite build` — ok.
+  - `./scripts/ui-test.sh tests/entrypoint-tungo-requests.spec.ts` — 17/17
+    passed, including the new last-activity ordering test.
+- Review findings/fixes: `TestRequestRingMergeCapacityAndEviction` asserted
+  the old "merge keeps ring position" order; it now asserts the merged row
+  moves first because the merge is its latest activity, while its start time
+  stays the earlier one. The `updated` field is optional in the UI type so
+  fixtures without it keep ordering/displaying by `time`.
+- Deferred/limitation: `wisper/go.mod` still pins `x v0.33.0`; the live
+  records need the next x release and a dependency bump (the workspace build
+  already uses the local x). Row ordering by `updated` uses the server's
+  clock; no client-side timestamp is involved.
 
 ### Task 3 — verification
 
@@ -95,4 +120,19 @@ Implementation record:
 - `cd wisper/web-e2e && npx playwright test tests/entrypoint-tungo-requests.spec.ts`
 
 Implementation record:
-- _pending_
+- Date/status: 2026-12-03, done.
+- Repository + commit: covered by `go-gost/x` @ `b4f69ce` and
+  `go-gost/wisper` @ `c6e0812`.
+- Commands/results:
+  - `cd x && go test ./handler/tungo/ -count=1` — ok.
+  - `cd x && CGO_ENABLED=1 go test -race ./handler/tungo/ -run
+    'TestRecorderPeriodReportsAFlowWhileItRuns|TestHandlerCloseRacesHandle'
+    -count=1` — ok.
+  - `cd x && go test ./recorder/ ./internal/util/sniffing/ -count=1` — ok.
+  - `cd wisper && go test ./tunnel/entrypoint/ ./api/ -count=1` — ok.
+  - `cd wisper/web-src && npm run typecheck` — ok.
+  - `cd wisper && ./scripts/ui-test.sh
+    tests/entrypoint-tungo-requests.spec.ts` — 17/17 passed.
+- Deferred: x release + wisper `go.mod` bump (see Task 2); UDP row
+  finalization still waits for the 30 s idle timeout, though interims now
+  show it while it runs.
