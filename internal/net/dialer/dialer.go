@@ -2,6 +2,7 @@ package dialer
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"runtime"
@@ -9,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/go-gost/core/bypass"
 	"github.com/go-gost/core/logger"
 	ctxvalue "github.com/go-gost/x/ctx"
 	ictx "github.com/go-gost/x/internal/ctx"
@@ -23,6 +25,10 @@ const (
 // DefaultNetDialer is the default Dialer used when a nil Dialer is provided.
 var (
 	DefaultNetDialer = &Dialer{}
+
+	// ErrDialDenied is returned when the resolved destination address is
+	// refused by the service bypass carried in the dial context.
+	ErrDialDenied = errors.New("destination denied by bypass")
 )
 
 // Dialer is a network dialer with support for interface binding, network
@@ -150,6 +156,10 @@ func (d *Dialer) dialOnce(ctx context.Context, network, addr, ifceName string, i
 	default:
 		return nil, fmt.Errorf("dial: unsupported network %s", network)
 	}
+	bypassNetwork := "tcp"
+	if strings.HasPrefix(network, "udp") {
+		bypassNetwork = "udp"
+	}
 	// Prefer the pure-Go resolver on most platforms to avoid cgo DNS
 	// lookups blocking OS threads. On Android this must NOT be forced:
 	// the pure-Go resolver reads /etc/resolv.conf, which does not exist
@@ -165,6 +175,14 @@ func (d *Dialer) dialOnce(ctx context.Context, network, addr, ifceName string, i
 		Resolver:  resolver,
 		LocalAddr: ifAddr,
 		Control: func(network, address string, c syscall.RawConn) error {
+			// address is the RESOLVED ip:port of this connection attempt (Go calls
+			// Control after DNS, once per candidate address). Re-check the service's
+			// bypass here so a hostname can't reach an address the bypass refuses.
+			if bp, svc := ictx.DialBypassFromContext(ctx); bp != nil &&
+				bp.Contains(ctx, bypassNetwork, address, bypass.WithService(svc)) {
+				log.Warnf("dial %s/%s: resolved address denied by bypass (requested %s)", address, network, addr)
+				return fmt.Errorf("dial %s: %w", address, ErrDialDenied)
+			}
 			return c.Control(func(fd uintptr) {
 				if ifceName != "" && bindToDevice {
 					if err := bindDevice(network, address, fd, ifceName); err != nil {
