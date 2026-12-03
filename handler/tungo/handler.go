@@ -36,9 +36,6 @@ type tungoHandler struct {
 	stats    *stats_util.HandlerStats
 	limiter  traffic.TrafficLimiter
 	recorder recorder.RecorderObject
-	// sessionRecorder reports a flow while it is still open when
-	// recorder.period is set. It is shared by every flow this handler serves.
-	sessionRecorder *xrecorder.SessionRecorder
 
 	// mu guards the lifecycle fields below, which Close and Handle reach
 	// concurrently. It is never held across stack.Wait or stack.Close.
@@ -92,10 +89,6 @@ func (h *tungoHandler) Init(md md.Metadata) (err error) {
 		}
 	}
 
-	h.sessionRecorder = xrecorder.NewSessionRecorder(h.recorder.Recorder, xrecorder.SessionRecorderOptions{
-		Period: h.md.recorderPeriod,
-	})
-
 	return
 }
 
@@ -142,9 +135,8 @@ func (h *tungoHandler) Handle(ctx context.Context, conn net.Conn, opts ...handle
 		sniffingResponseTimeout: h.md.sniffingResponseTimeout,
 		sniffingFallback:        h.md.sniffingFallback,
 
-		recorder:        h.recorder,
-		sessionRecorder: h.sessionRecorder,
-		stats:           h.stats,
+		recorder: h.recorder,
+		stats:    h.stats,
 
 		ipv6: h.md.ipv6,
 
@@ -217,7 +209,7 @@ func (h *tungoHandler) Close() error {
 	if s != nil {
 		s.Close()
 	}
-	return h.sessionRecorder.Close()
+	return nil
 }
 
 func (h *tungoHandler) observeStats(ctx context.Context) {

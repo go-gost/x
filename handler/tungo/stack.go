@@ -59,9 +59,6 @@ type transportHandler struct {
 
 	stats    *stats_util.HandlerStats
 	recorder recorder.RecorderObject
-	// sessionRecorder reports a flow while it is still open. Nil or a period
-	// of zero falls back to a single record when the flow ends.
-	sessionRecorder *xrecorder.SessionRecorder
 
 	ipv6 bool
 
@@ -151,9 +148,6 @@ func (h *transportHandler) handleTCPConn(originConn adapter.TCPConn) {
 	pStats := xstats.Stats{}
 	conn = stats_wrapper.WrapConn(conn, &pStats)
 
-	session := h.sessionRecorder.NewSession(ctx, &pStats)
-	ctx = ictx.ContextWithSession(ctx, session)
-
 	defer func() {
 		if err != nil {
 			ro.Err = err.Error()
@@ -161,7 +155,7 @@ func (h *transportHandler) handleTCPConn(originConn adapter.TCPConn) {
 		ro.InputBytes = pStats.Get(stats.KindInputBytes)
 		ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
 		ro.Duration = time.Since(start)
-		if err := session.Finish(ctx, *ro); err != nil {
+		if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
 			log.Errorf("record: %v", err)
 		}
 
@@ -230,7 +224,6 @@ func (h *transportHandler) handleTCPConn(originConn adapter.TCPConn) {
 
 		sniffer := &sniffing.Sniffer{
 			Recorder:        h.recorder.Recorder,
-			SessionRecorder: h.sessionRecorder,
 			RecorderOptions: h.recorder.Options,
 			ReadTimeout:     h.sniffingResponseTimeout,
 		}
@@ -274,11 +267,6 @@ func (h *transportHandler) handleTCPConn(originConn adapter.TCPConn) {
 		return
 	}
 	defer cc.Close()
-
-	// The destination and the route are known now, so this is the first
-	// moment the record can carry them; the session reports the flow from
-	// here on while it is still open.
-	session.Start(*ro)
 
 	ro.SrcAddr = cc.LocalAddr().String()
 	log = log.WithFields(map[string]any{"src": ro.SrcAddr})
@@ -333,9 +321,6 @@ func (h *transportHandler) handleUDPConn(uc adapter.UDPConn) {
 	pStats := xstats.Stats{}
 	conn = stats_wrapper.WrapConn(conn, &pStats)
 
-	session := h.sessionRecorder.NewSession(ctx, &pStats)
-	ctx = ictx.ContextWithSession(ctx, session)
-
 	defer func() {
 		if err != nil {
 			ro.Err = err.Error()
@@ -343,7 +328,7 @@ func (h *transportHandler) handleUDPConn(uc adapter.UDPConn) {
 		ro.InputBytes = pStats.Get(stats.KindInputBytes)
 		ro.OutputBytes = pStats.Get(stats.KindOutputBytes)
 		ro.Duration = time.Since(start)
-		if err := session.Finish(ctx, *ro); err != nil {
+		if err := ro.Record(ctx, h.recorder.Recorder); err != nil {
 			log.Errorf("record: %v", err)
 		}
 
@@ -361,8 +346,6 @@ func (h *transportHandler) handleUDPConn(uc adapter.UDPConn) {
 		return
 	}
 	defer cc.Close()
-
-	session.Start(*ro)
 
 	ro.SrcAddr = cc.LocalAddr().String()
 	log = log.WithFields(map[string]any{"src": ro.SrcAddr})
