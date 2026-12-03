@@ -36,7 +36,7 @@ interim session records while a flow ran.
 - Reverted after the user's feedback: the live list is not wanted, and the
   recorder's report time is already the end time, so no x change is needed.
 - `014660d` restores `handler/tungo` byte-for-byte to its pre-feature state
-  (`git diff b4f69ce^ -- handler/tungo` is empty) and removes the test.
+  (`git diff a957eac^ -- handler/tungo` is empty) and removes the test.
 
 Implementation record:
 - Date/status: 2026-12-03, implemented then reverted.
