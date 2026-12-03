@@ -49,7 +49,7 @@ Files:
 
 Implementation record:
 - Date/status: 2026-12-03, done.
-- Repository + commit: `go-gost/x` @ `d390af8`.
+- Repository + commit: `go-gost/x` @ `b4f69ce`.
 - Files changed: `handler/tungo/metadata.go`, `handler/tungo/handler.go`,
   `handler/tungo/stack.go`, `handler/tungo/session_recorder_test.go` (new),
   `docs/plans/2026-12-03-tungo-live-request-records.md` (new).
