@@ -27,6 +27,10 @@ type metadata struct {
 	observerPeriod       time.Duration
 	observerResetTraffic bool
 
+	// recorderPeriod is how often a running flow is reported while it is
+	// still open. Zero keeps the one-record-at-the-end behaviour.
+	recorderPeriod time.Duration
+
 	limiterRefreshInterval time.Duration
 	limiterCleanupInterval time.Duration
 
@@ -57,6 +61,8 @@ func (h *tungoHandler) parseMetadata(md mdata.Metadata) (err error) {
 		h.md.observerPeriod = time.Second
 	}
 	h.md.observerResetTraffic = mdutil.GetBool(md, "observer.resetTraffic")
+
+	h.md.recorderPeriod = mdutil.GetDuration(md, "recorder.period", "recorder.reportPeriod")
 
 	h.md.limiterRefreshInterval = mdutil.GetDuration(md, "limiter.refreshInterval")
 	h.md.limiterCleanupInterval = mdutil.GetDuration(md, "limiter.cleanupInterval")
