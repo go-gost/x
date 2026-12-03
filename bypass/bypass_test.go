@@ -25,8 +25,9 @@ type mockResolver struct {
 }
 
 type reentrantResolver struct {
-	bypass *localBypass
-	calls  int
+	bypass  *localBypass
+	bypass2 *localBypass
+	calls   int
 }
 
 func (r *reentrantResolver) Resolve(ctx context.Context, _, _ string, _ ...resolver.Option) ([]net.IP, error) {
@@ -34,8 +35,26 @@ func (r *reentrantResolver) Resolve(ctx context.Context, _, _ string, _ ...resol
 	// Resolving a hostname-based nameserver may dial through the same bypass.
 	// The nested check must retain the original-address decision without
 	// recursively invoking this resolver.
-	r.bypass.Contains(ctx, "udp", "nameserver.example:53")
+	b := r.bypass
+	if r.bypass2 != nil {
+		b = r.bypass2
+	}
+	b.Contains(ctx, "udp", "nameserver.example:53")
 	return []net.IP{net.ParseIP("8.8.8.8")}, nil
+}
+
+type blockingResolver struct {
+	deadline time.Time
+	block    bool
+}
+
+func (r *blockingResolver) Resolve(ctx context.Context, _, _ string, _ ...resolver.Option) ([]net.IP, error) {
+	r.deadline, _ = ctx.Deadline()
+	if r.block {
+		<-ctx.Done()
+		return nil, ctx.Err()
+	}
+	return nil, nil
 }
 
 func (r *mockResolver) Resolve(context.Context, string, string, ...resolver.Option) ([]net.IP, error) {
@@ -65,6 +84,12 @@ func TestResolverOption(t *testing.T) {
 	r := &mockResolver{}
 	ResolverOption(r)(&opts)
 	assert.Same(t, r, opts.resolver)
+}
+
+func TestResolverTimeoutOption(t *testing.T) {
+	var opts options
+	ResolverTimeoutOption(time.Second)(&opts)
+	assert.Equal(t, time.Second, opts.resolverTimeout)
 }
 
 func TestReloadPeriodOption(t *testing.T) {
@@ -318,6 +343,18 @@ func TestContains_ResolverReentrySkipsDNSExpansion(t *testing.T) {
 	defer b.Close()
 
 	assert.True(t, b.Contains(context.Background(), "tcp", "dns.google:443"))
+	assert.Equal(t, 2, r.calls)
+}
+
+func TestContains_SharedResolverReentryAcrossBypasses(t *testing.T) {
+	r := &reentrantResolver{}
+	b1 := newSyncedBypass(MatchersOption([]string{"8.8.8.8"}), ResolverOption(r))
+	b2 := newSyncedBypass(MatchersOption([]string{"8.8.8.8"}), ResolverOption(r))
+	r.bypass2 = b2
+	defer b1.Close()
+	defer b2.Close()
+
+	assert.True(t, b1.Contains(context.Background(), "tcp", "nameserver.example:53"))
 	assert.Equal(t, 1, r.calls)
 }
 
@@ -329,10 +366,57 @@ func TestContains_ResolverContextDoesNotSuppressAnotherBypass(t *testing.T) {
 	)
 	defer b.Close()
 
-	other := &localBypass{}
-	ctx := context.WithValue(context.Background(), resolvingContextKey{}, &resolvingContext{bypass: other})
+	other := &mockResolver{}
+	ctx := context.WithValue(context.Background(), resolvingContextKey{}, &resolvingContext{
+		resolver: resolverIdentity(other),
+		network:  "ip",
+		host:     "dns.google",
+	})
 	assert.True(t, b.Contains(ctx, "tcp", "dns.google:443"))
 	assert.Equal(t, 1, r.calls)
+}
+
+func TestContains_ResolverTimeout(t *testing.T) {
+	r := &blockingResolver{block: true}
+	b := newSyncedBypass(
+		MatchersOption([]string{"8.8.8.8"}),
+		ResolverOption(r),
+		ResolverTimeoutOption(20*time.Millisecond),
+	)
+	defer b.Close()
+
+	start := time.Now()
+	assert.False(t, b.Contains(context.Background(), "tcp", "dns.google:443"))
+	assert.Less(t, time.Since(start), time.Second)
+}
+
+func TestContains_ResolverPreservesShorterCallerDeadline(t *testing.T) {
+	r := &blockingResolver{block: true}
+	b := newSyncedBypass(
+		MatchersOption([]string{"8.8.8.8"}),
+		ResolverOption(r),
+		ResolverTimeoutOption(time.Minute),
+	)
+	defer b.Close()
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	want, _ := ctx.Deadline()
+	defer cancel()
+	assert.False(t, b.Contains(ctx, "tcp", "dns.google:443"))
+	assert.WithinDuration(t, want, r.deadline, time.Millisecond)
+}
+
+func TestContains_ResolverDefaultTimeout(t *testing.T) {
+	r := &blockingResolver{}
+	b := newSyncedBypass(
+		MatchersOption([]string{"8.8.8.8"}),
+		ResolverOption(r),
+	)
+	defer b.Close()
+
+	start := time.Now()
+	assert.False(t, b.Contains(context.Background(), "tcp", "dns.google:443"))
+	assert.WithinDuration(t, start.Add(defaultResolverTimeout), r.deadline, time.Second)
 }
 
 func TestContains_DoesNotResolveUnneededAddresses(t *testing.T) {

@@ -843,6 +843,15 @@ func TestResolverRegistry_Delegate(t *testing.T) {
 	}
 }
 
+func TestResolverRegistry_WrappersShareIdentity(t *testing.T) {
+	r := new(resolverRegistry)
+	w1 := r.Get("r").(*resolverWrapper)
+	w2 := r.Get("r").(*resolverWrapper)
+	if w1.ResolverIdentity() != w2.ResolverIdentity() {
+		t.Fatal("wrappers for the same registry entry must share an identity")
+	}
+}
+
 func TestResolverRegistry_NilUnderlying(t *testing.T) {
 	r := new(resolverRegistry)
 	w := r.Get("ghost")

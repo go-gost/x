@@ -57,6 +57,7 @@ func ParseBypass(cfg *config.BypassConfig) bypass.Bypass {
 	opts := []xbypass.Option{
 		xbypass.MatchersOption(cfg.Matchers),
 		xbypass.ResolverOption(registry.ResolverRegistry().Get(cfg.Resolver)),
+		xbypass.ResolverTimeoutOption(cfg.ResolverTimeout),
 		xbypass.WhitelistOption(cfg.Reverse || cfg.Whitelist),
 		xbypass.NetworkOption(cfg.Network),
 		xbypass.ReloadPeriodOption(cfg.Reload),

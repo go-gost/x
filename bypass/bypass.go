@@ -22,6 +22,7 @@ import (
 	"errors"
 	"io"
 	"net"
+	"reflect"
 	"strings"
 	"sync"
 	"time"
@@ -79,7 +80,12 @@ type options struct {
 	// resolver optionally resolves domain names before matching. A match on
 	// any returned IP address is treated as an address match.
 	resolver resolver.Resolver
+
+	// resolverTimeout bounds resolver-backed matching.
+	resolverTimeout time.Duration
 }
+
+const defaultResolverTimeout = 5 * time.Second
 
 // Option is a functional option for configuring a Bypass instance.
 type Option func(opts *options)
@@ -114,6 +120,14 @@ func MatchersOption(matchers []string) Option {
 func ResolverOption(r resolver.Resolver) Option {
 	return func(opts *options) {
 		opts.resolver = r
+	}
+}
+
+// ResolverTimeoutOption sets the maximum duration of a resolver-backed match.
+// Non-positive values use the default timeout.
+func ResolverTimeoutOption(timeout time.Duration) Option {
+	return func(opts *options) {
+		opts.resolverTimeout = timeout
 	}
 }
 
@@ -159,21 +173,40 @@ func LoggerOption(logger logger.Logger) Option {
 // bypassDecision represents the outcome of evaluating a bypass rule.
 type bypassDecision int
 
-// resolvingContextKey stores the bypasses currently performing DNS lookups.
+// resolvingContextKey stores resolver questions active in the current call tree.
 type resolvingContextKey struct{}
 
 type resolvingContext struct {
-	bypass *localBypass
-	parent *resolvingContext
+	resolver any
+	network  string
+	host     string
+	parent   *resolvingContext
 }
 
-func (rc *resolvingContext) contains(bypass *localBypass) bool {
+func (rc *resolvingContext) contains(resolver any, network, host string) bool {
 	for ; rc != nil; rc = rc.parent {
-		if rc.bypass == bypass {
+		if rc.resolver == resolver && rc.network == network && rc.host == host {
 			return true
 		}
 	}
 	return false
+}
+
+// resolverIdentity returns a stable, comparable identity. Registry wrappers
+// expose the identity of their registration so separate Get calls compare equal.
+func resolverIdentity(r resolver.Resolver) any {
+	if p, ok := r.(interface{ ResolverIdentity() any }); ok {
+		if id := p.ResolverIdentity(); id != nil && reflect.TypeOf(id).Comparable() {
+			return id
+		}
+	}
+	t := reflect.TypeOf(r)
+	if t != nil && t.Comparable() {
+		return r
+	}
+	// Conservatively treat non-comparable values of the same type as one
+	// resolver. Resolver implementations are normally pointers.
+	return t
 }
 
 const (
@@ -481,20 +514,30 @@ func (p *localBypass) decideResolved(ctx context.Context, network, addr string) 
 	patterns := p.patterns
 	p.mu.RUnlock()
 	resolving, _ := ctx.Value(resolvingContextKey{}).(*resolvingContext)
+	resolverID := resolverIdentity(p.options.resolver)
 
 	matched := p.options.network == "" || p.options.network == network
 	if matched && patterns != nil {
 		matched = patterns.matchAny(addr)
-		if !matched && p.options.resolver != nil && !resolving.contains(p) {
+		if !matched && p.options.resolver != nil {
 			host, port, err := net.SplitHostPort(addr)
 			if err != nil {
 				host, port = addr, ""
 			}
-			if net.ParseIP(host) == nil {
+			questionHost := strings.ToLower(strings.TrimSuffix(host, "."))
+			if net.ParseIP(host) == nil && !resolving.contains(resolverID, "ip", questionHost) {
 				resolveCtx := context.WithValue(ctx, resolvingContextKey{}, &resolvingContext{
-					bypass: p,
-					parent: resolving,
+					resolver: resolverID,
+					network:  "ip",
+					host:     questionHost,
+					parent:   resolving,
 				})
+				timeout := p.options.resolverTimeout
+				if timeout <= 0 {
+					timeout = defaultResolverTimeout
+				}
+				resolveCtx, cancel := context.WithTimeout(resolveCtx, timeout)
+				defer cancel()
 				ips, err := p.options.resolver.Resolve(resolveCtx, "ip", host)
 				if err != nil {
 					p.logger.Debugf("resolve %s: %v", host, err)

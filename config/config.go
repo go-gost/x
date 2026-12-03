@@ -214,16 +214,17 @@ type AdmissionConfig struct {
 type BypassConfig struct {
 	Name string `json:"name"`
 	// Deprecated: use whitelist instead
-	Reverse   bool          `yaml:",omitempty" json:"reverse,omitempty"`
-	Whitelist bool          `yaml:",omitempty" json:"whitelist,omitempty"`
-	Network   string        `yaml:",omitempty" json:"network,omitempty"`
-	Resolver  string        `yaml:",omitempty" json:"resolver,omitempty"`
-	Matchers  []string      `yaml:",omitempty" json:"matchers,omitempty"`
-	Reload    time.Duration `yaml:",omitempty" json:"reload,omitempty"`
-	File      *FileLoader   `yaml:",omitempty" json:"file,omitempty"`
-	Redis     *RedisLoader  `yaml:",omitempty" json:"redis,omitempty"`
-	HTTP      *HTTPLoader   `yaml:"http,omitempty" json:"http,omitempty"`
-	Plugin    *PluginConfig `yaml:",omitempty" json:"plugin,omitempty"`
+	Reverse         bool          `yaml:",omitempty" json:"reverse,omitempty"`
+	Whitelist       bool          `yaml:",omitempty" json:"whitelist,omitempty"`
+	Network         string        `yaml:",omitempty" json:"network,omitempty"`
+	Resolver        string        `yaml:",omitempty" json:"resolver,omitempty"`
+	ResolverTimeout time.Duration `yaml:"resolverTimeout,omitempty" json:"resolverTimeout,omitempty"`
+	Matchers        []string      `yaml:",omitempty" json:"matchers,omitempty"`
+	Reload          time.Duration `yaml:",omitempty" json:"reload,omitempty"`
+	File            *FileLoader   `yaml:",omitempty" json:"file,omitempty"`
+	Redis           *RedisLoader  `yaml:",omitempty" json:"redis,omitempty"`
+	HTTP            *HTTPLoader   `yaml:"http,omitempty" json:"http,omitempty"`
+	Plugin          *PluginConfig `yaml:",omitempty" json:"plugin,omitempty"`
 }
 
 type FileLoader struct {

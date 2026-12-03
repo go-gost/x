@@ -6,6 +6,7 @@ import (
 	"net"
 	"testing"
 
+	corebypass "github.com/go-gost/core/bypass"
 	"github.com/go-gost/core/logger"
 	"github.com/go-gost/core/resolver"
 	"github.com/go-gost/x/config"
@@ -15,6 +16,19 @@ import (
 
 type staticResolver struct {
 	ips []net.IP
+}
+
+type reentrantResolver struct {
+	next  corebypass.Bypass
+	calls int
+}
+
+func (r *reentrantResolver) Resolve(ctx context.Context, _, _ string, _ ...resolver.Option) ([]net.IP, error) {
+	r.calls++
+	if r.next != nil {
+		r.next.Contains(ctx, "udp", "nameserver.example:53")
+	}
+	return []net.IP{net.ParseIP("8.8.8.8")}, nil
 }
 
 func (r *staticResolver) Resolve(context.Context, string, string, ...resolver.Option) ([]net.IP, error) {
@@ -103,6 +117,26 @@ func TestParseBypass_WithResolver(t *testing.T) {
 	})
 	if !bp.Contains(context.Background(), "tcp", "dns.google:443") {
 		t.Fatal("expected resolved IP to match bypass")
+	}
+}
+
+func TestParseBypass_SharedRegistryResolverReentry(t *testing.T) {
+	const name = "bypass-reentry-test-resolver"
+	registry.ResolverRegistry().Unregister(name)
+	t.Cleanup(func() { registry.ResolverRegistry().Unregister(name) })
+	r := &reentrantResolver{}
+	if err := registry.ResolverRegistry().Register(name, r); err != nil {
+		t.Fatal(err)
+	}
+
+	b1 := ParseBypass(&config.BypassConfig{Resolver: name, Matchers: []string{"8.8.8.8"}})
+	b2 := ParseBypass(&config.BypassConfig{Resolver: name, Matchers: []string{"8.8.8.8"}})
+	r.next = b2
+	if !b1.Contains(context.Background(), "tcp", "nameserver.example:53") {
+		t.Fatal("expected resolved IP to match bypass")
+	}
+	if r.calls != 1 {
+		t.Fatalf("resolver calls = %d, want 1", r.calls)
 	}
 }
 

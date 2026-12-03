@@ -35,6 +35,17 @@ type resolverWrapper struct {
 	r    *resolverRegistry
 }
 
+type resolverIdentity struct {
+	registry *resolverRegistry
+	name     string
+}
+
+// ResolverIdentity identifies the registry entry independently of the wrapper
+// instance returned by Get.
+func (w *resolverWrapper) ResolverIdentity() any {
+	return resolverIdentity{registry: w.r, name: w.name}
+}
+
 func (w *resolverWrapper) Resolve(ctx context.Context, network, host string, opts ...resolver.Option) ([]net.IP, error) {
 	r := w.r.get(w.name)
 	if r == nil {

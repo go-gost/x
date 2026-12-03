@@ -84,6 +84,11 @@ definitions:
             network:
                 type: string
                 x-go-name: Network
+            resolver:
+                type: string
+                x-go-name: Resolver
+            resolverTimeout:
+                $ref: '#/definitions/Duration'
             plugin:
                 $ref: '#/definitions/PluginConfig'
             redis:
