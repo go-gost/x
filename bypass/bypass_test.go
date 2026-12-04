@@ -147,6 +147,38 @@ func TestContains_StripsPort(t *testing.T) {
 	assert.True(t, b.Contains(context.Background(), "tcp", "192.168.1.1:8080"))
 }
 
+// TestContains_HostOption pins the host a caller passes beside an already
+// resolved address. A rule naming a domain (".example.com" matches the apex and
+// its subdomains) has to decide the flow even when the dial address is an IP:
+// the hop selector resolves the target before it consults the rule, so the
+// address alone can no longer carry the name the rule was written with.
+func TestContains_HostOption(t *testing.T) {
+	tests := []struct {
+		name      string
+		whitelist bool
+		matchers  []string
+		addr      string
+		host      string
+		want      bool
+	}{
+		{"whitelist suffix rule matches the host", true, []string{".home.pi"}, "192.168.100.200:80", "ai.home.pi:80", false},
+		{"whitelist exact rule matches the host", true, []string{"ai.home.pi"}, "192.168.100.200:80", "ai.home.pi:80", false},
+		{"whitelist rule with a port matches the host", true, []string{".home.pi:80"}, "192.168.100.200:80", "ai.home.pi:80", false},
+		{"whitelist rule matches neither", true, []string{".home.pi"}, "203.0.113.9:80", "example.com:80", true},
+		{"whitelist keeps the address decision without a host", true, []string{".home.pi"}, "192.168.100.200:80", "", true},
+		{"blacklist rule matches the host", false, []string{".home.pi"}, "192.168.100.200:80", "ai.home.pi:80", true},
+		{"blacklist rule matches neither", false, []string{".home.pi"}, "192.168.100.200:80", "example.com:80", false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			b := newSyncedBypass(WhitelistOption(tt.whitelist), MatchersOption(tt.matchers))
+			defer b.Close()
+
+			assert.Equal(t, tt.want, b.Contains(context.Background(), "tcp", tt.addr, bypass.WithHostOption(tt.host)))
+		})
+	}
+}
+
 func TestContains_CIDRMatch(t *testing.T) {
 	b := newSyncedBypass(MatchersOption([]string{"10.0.0.0/8"}))
 	defer b.Close()
@@ -312,32 +344,32 @@ func TestMatched_IP(t *testing.T) {
 	b := newSyncedBypass(MatchersOption([]string{"192.168.1.1"}))
 	defer b.Close()
 
-	assert.Equal(t, decisionBypass, b.decide("", "192.168.1.1"))
-	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.1"))
+	assert.Equal(t, decisionBypass, b.decide("", "192.168.1.1", ""))
+	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.1", ""))
 }
 
 func TestMatched_CIDR(t *testing.T) {
 	b := newSyncedBypass(MatchersOption([]string{"10.0.0.0/8"}))
 	defer b.Close()
 
-	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.1"))
-	assert.Equal(t, decisionProxy, b.decide("", "192.168.1.1"))
+	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.1", ""))
+	assert.Equal(t, decisionProxy, b.decide("", "192.168.1.1", ""))
 }
 
 func TestMatched_Wildcard(t *testing.T) {
 	b := newSyncedBypass(MatchersOption([]string{"*.example.com"}))
 	defer b.Close()
 
-	assert.Equal(t, decisionBypass, b.decide("", "foo.example.com"))
-	assert.Equal(t, decisionProxy, b.decide("", "foo.other.com"))
+	assert.Equal(t, decisionBypass, b.decide("", "foo.example.com", ""))
+	assert.Equal(t, decisionProxy, b.decide("", "foo.other.com", ""))
 }
 
 func TestMatched_IPRange(t *testing.T) {
 	b := newSyncedBypass(MatchersOption([]string{"10.0.0.1-10.0.0.100"}))
 	defer b.Close()
 
-	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.50"))
-	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.200"))
+	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.50", ""))
+	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.200", ""))
 }
 
 // --- reload tests ---
@@ -1177,33 +1209,33 @@ func TestDecide_BlacklistMatched(t *testing.T) {
 	b := newSyncedBypass(MatchersOption([]string{"192.168.1.1"}))
 	defer b.Close()
 
-	assert.Equal(t, decisionBypass, b.decide("", "192.168.1.1"))
+	assert.Equal(t, decisionBypass, b.decide("", "192.168.1.1", ""))
 }
 
 func TestDecide_BlacklistNotMatched(t *testing.T) {
 	b := newSyncedBypass(MatchersOption([]string{"192.168.1.1"}))
 	defer b.Close()
 
-	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.1"))
+	assert.Equal(t, decisionProxy, b.decide("", "10.0.0.1", ""))
 }
 
 func TestDecide_WhitelistMatched(t *testing.T) {
 	b := newSyncedBypass(WhitelistOption(true), MatchersOption([]string{"192.168.1.1"}))
 	defer b.Close()
 
-	assert.Equal(t, decisionProxy, b.decide("", "192.168.1.1"))
+	assert.Equal(t, decisionProxy, b.decide("", "192.168.1.1", ""))
 }
 
 func TestDecide_WhitelistNotMatched(t *testing.T) {
 	b := newSyncedBypass(WhitelistOption(true), MatchersOption([]string{"192.168.1.1"}))
 	defer b.Close()
 
-	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.1"))
+	assert.Equal(t, decisionBypass, b.decide("", "10.0.0.1", ""))
 }
 
 func TestDecide_NilPatterns(t *testing.T) {
 	lb := &localBypass{logger: xlogger.Nop()}
-	assert.Equal(t, decisionProxy, lb.decide("", "anything"))
+	assert.Equal(t, decisionProxy, lb.decide("", "anything", ""))
 }
 
 // --- evaluate (bypassGroup) tests ---

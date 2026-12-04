@@ -428,16 +428,30 @@ func (p *localBypass) parsePatterns(r io.Reader) (patterns []string, err error) 
 	return
 }
 
+// Contains reports whether the address is a bypass match. opts may carry the
+// caller's own name for the destination (the host a resolved address came
+// from), which is matched as well: a rule written for a domain has to decide a
+// flow whose address is already an IP.
 func (p *localBypass) Contains(ctx context.Context, network, addr string, opts ...bypass.Option) bool {
 	if addr == "" || p == nil {
 		return false
 	}
 
-	decision := p.decide(network, addr)
+	var options bypass.Options
+	for _, opt := range opts {
+		if opt != nil {
+			opt(&options)
+		}
+	}
+
+	decision := p.decide(network, addr, options.Host)
 
 	log := p.logger.WithFields(map[string]any{
 		"sid": ctxvalue.SidFromContext(ctx),
 	})
+	if options.Host != "" && options.Host != addr {
+		log = log.WithFields(map[string]any{"host": options.Host})
+	}
 	log.Debugf("%s: %s, whitelist: %t", decision, addr, p.options.whitelist)
 
 	return decision == decisionBypass
@@ -445,14 +459,20 @@ func (p *localBypass) Contains(ctx context.Context, network, addr string, opts .
 
 // decide returns the bypass decision for the given address. Network and
 // address predicates form one base match, then whitelist mode is applied once
-// to that combined result.
-func (p *localBypass) decide(network string, addr string) bypassDecision {
+// to that combined result. host is the caller's name for the destination (the
+// domain an address was resolved from, typically); a rule may name that instead
+// of the address, so either one matching counts as the destination matching.
+func (p *localBypass) decide(network string, addr, host string) bypassDecision {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
 	matched := p.options.network == "" || p.options.network == network
 	if p.patterns != nil {
-		matched = matched && p.patterns.matchAny(addr)
+		hit := p.patterns.matchAny(addr)
+		if !hit && host != "" && host != addr {
+			hit = p.patterns.matchAny(host)
+		}
+		matched = matched && hit
 	} else if p.options.network == "" {
 		// A bypass with no predicates has no base match.
 		matched = false
