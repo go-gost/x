@@ -23,6 +23,23 @@ import (
 	xrecorder "github.com/go-gost/x/recorder"
 )
 
+// syncRouting copies the routing metadata the caller's object accumulated
+// during the upstream dial onto the record this sniffer writes. HandleHTTP
+// records on a clone taken before the dial, so without this refresh every HTTP
+// flow would be recorded without its hops: a request history that reads the
+// path would call a tunnelled flow direct, and on a keep-alive connection that
+// reading would stand until the caller's own record arrives at close.
+func syncRouting(dst, src *xrecorder.HandlerRecorderObject) {
+	if dst == nil || src == nil || dst == src {
+		return
+	}
+	// A fresh slice: the clone shares the caller's backing array, so replacing
+	// hops in place here would rewrite the caller's own record.
+	dst.Path = append([]xrecorder.PathHop(nil), src.Path...)
+	dst.Chain = src.Chain
+	dst.Route = src.Route
+}
+
 // HandleHTTP sniffs and proxies an HTTP connection. It reads the initial
 // request, applies bypass rules, and forwards traffic to the upstream.
 func (h *Sniffer) HandleHTTP(ctx context.Context, network string, conn net.Conn, opts ...HandleOption) error {
@@ -139,6 +156,9 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, network string, conn net.Conn,
 		if !freshHit {
 			if cc == nil {
 				cc, err = dialFn(ctx, network, host)
+				// The chain writes its hops onto the caller's object while it
+				// dials; this record was cloned before that.
+				syncRouting(ro, ho.RecorderObject)
 				if err != nil {
 					if staleResp != nil && h.Cache != nil && h.Cache.ServeStale() {
 						ro.Time = time.Now()

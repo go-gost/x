@@ -323,6 +323,91 @@ func TestHandleHTTP_BasicProxy(t *testing.T) {
 	}
 }
 
+// TestHandleHTTP_RecordsTheDialPath pins the routing metadata the chain writes
+// while it dials. This sniffer records on a clone of the caller's object taken
+// before the dial, so the clone has to be refreshed afterwards: a request
+// history that classifies a flow by its path would otherwise record every
+// HTTP flow on a tunnel as a direct one — and on a keep-alive connection that
+// reading stands until the caller's own record arrives at connection close.
+func TestHandleHTTP_RecordsTheDialPath(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer upstream.Close()
+
+	rec := &captureRecorder{}
+	h := &Sniffer{
+		ReadTimeout: 5 * time.Second,
+		Recorder:    rec,
+	}
+	ro := &xrecorder.HandlerRecorderObject{}
+	hops := []xrecorder.PathHop{
+		{Chain: "split", Hop: 0, Node: "hub", Addr: "peer-key", ConnectMs: 3},
+		{Hop: 1, Addr: "example.com:80", ConnectMs: 5},
+	}
+	const route = "hub@peer-key > example.com:80"
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- h.HandleHTTP(context.Background(), "tcp", serverConn,
+			WithDial(func(ctx context.Context, network, address string) (net.Conn, error) {
+				// What the chain does on the caller's object while it dials.
+				ro.Chain = "split"
+				ro.Path = append([]xrecorder.PathHop(nil), hops...)
+				ro.Route = route
+				return net.Dial("tcp", upstream.Listener.Addr().String())
+			}),
+			WithRecorderObject(ro),
+			WithLog(xlogger.Nop()),
+		)
+	}()
+
+	req, _ := http.NewRequest("GET", "http://example.com/", nil)
+	if err := req.Write(clientConn); err != nil {
+		t.Fatal(err)
+	}
+
+	resp, err := http.ReadResponse(bufio.NewReader(clientConn), req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		t.Fatalf("read body: %v", err)
+	}
+	resp.Body.Close()
+
+	clientConn.Close()
+	if err := <-errCh; err != nil {
+		t.Errorf("HandleHTTP returned: %v", err)
+	}
+
+	if len(rec.data) != 1 {
+		t.Fatalf("expected 1 recorder event, got %d", len(rec.data))
+	}
+	var recorded xrecorder.HandlerRecorderObject
+	if err := json.Unmarshal(rec.data[0], &recorded); err != nil {
+		t.Fatalf("unmarshal recorder event: %v", err)
+	}
+	if len(recorded.Path) != len(hops) {
+		t.Fatalf("recorded path = %+v, want the dial's %+v", recorded.Path, hops)
+	}
+	for i := range hops {
+		if recorded.Path[i] != hops[i] {
+			t.Errorf("recorded path[%d] = %+v, want %+v", i, recorded.Path[i], hops[i])
+		}
+	}
+	if recorded.Chain != "split" {
+		t.Errorf("recorded chain = %q, want %q", recorded.Chain, "split")
+	}
+	if recorded.Route != route {
+		t.Errorf("recorded route = %q, want %q", recorded.Route, route)
+	}
+}
+
 func TestHandleHTTP_HTTP2Detection(t *testing.T) {
 	h := &Sniffer{
 		ReadTimeout: 5 * time.Second,
