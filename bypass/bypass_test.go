@@ -508,7 +508,7 @@ func TestLoad_FileLoaderWithListError(t *testing.T) {
 		logger: xlogger.Nop(),
 	}
 	patterns, err := lb.load(context.Background())
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, patterns)
 }
 
@@ -520,7 +520,7 @@ func TestLoad_FileLoaderWithLoadError(t *testing.T) {
 		logger: xlogger.Nop(),
 	}
 	patterns, err := lb.load(context.Background())
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, patterns)
 }
 
@@ -532,7 +532,7 @@ func TestLoad_RedisLoaderWithListError(t *testing.T) {
 		logger: xlogger.Nop(),
 	}
 	patterns, err := lb.load(context.Background())
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, patterns)
 }
 
@@ -544,7 +544,7 @@ func TestLoad_RedisLoaderWithLoadError(t *testing.T) {
 		logger: xlogger.Nop(),
 	}
 	patterns, err := lb.load(context.Background())
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, patterns)
 }
 
@@ -556,7 +556,7 @@ func TestLoad_HTTPLoaderError(t *testing.T) {
 		logger: xlogger.Nop(),
 	}
 	patterns, err := lb.load(context.Background())
-	assert.NoError(t, err)
+	assert.ErrorIs(t, err, io.ErrUnexpectedEOF)
 	assert.Nil(t, patterns)
 }
 
@@ -1290,4 +1290,116 @@ func TestHasLoaders_WithFile(t *testing.T) {
 func TestHasLoaders_WithPeriod(t *testing.T) {
 	lb := &localBypass{options: options{period: time.Second}}
 	assert.True(t, lb.hasLoaders())
+}
+
+// --- Reload empty & error preservation tests (issue #157) ---
+
+func TestReload_NonEmptyToEmpty_Whitelist(t *testing.T) {
+	fl := &mockLoader{data: "allowed.example\n"}
+	b := &localBypass{
+		options: options{
+			whitelist:  true,
+			fileLoader: fl,
+		},
+		logger: xlogger.Nop(),
+	}
+	require.NoError(t, b.reload(context.Background()))
+
+	// Allowed host passes through proxy (Contains == false in whitelist mode).
+	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
+
+	// Empty the file and reload: previously allowed host must now be bypassed/denied.
+	fl.data = ""
+	require.NoError(t, b.reload(context.Background()))
+	assert.True(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
+}
+
+func TestReload_NonEmptyToEmpty_Blacklist(t *testing.T) {
+	fl := &mockLoader{data: "bypass.example\n"}
+	b := &localBypass{
+		options: options{
+			fileLoader: fl,
+		},
+		logger: xlogger.Nop(),
+	}
+	require.NoError(t, b.reload(context.Background()))
+
+	assert.True(t, b.Contains(context.Background(), "tcp", "bypass.example:443"))
+
+	fl.data = ""
+	require.NoError(t, b.reload(context.Background()))
+	assert.False(t, b.Contains(context.Background(), "tcp", "bypass.example:443"))
+}
+
+func TestReload_NonEmptyToEmpty_WithNetworkOption(t *testing.T) {
+	fl := &mockLoader{data: "allowed.example\n"}
+	b := &localBypass{
+		options: options{
+			network:    "tcp",
+			whitelist:  true,
+			fileLoader: fl,
+		},
+		logger: xlogger.Nop(),
+	}
+	require.NoError(t, b.reload(context.Background()))
+
+	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
+
+	// Emptying the loader must NOT fall back to network-only matching.
+	fl.data = ""
+	require.NoError(t, b.reload(context.Background()))
+	assert.True(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+	assert.True(t, b.Contains(context.Background(), "tcp", "other.example:443"))
+}
+
+func TestReload_LoaderError_KeepsPreviousPatterns(t *testing.T) {
+	fl := &mockLoader{data: "allowed.example\n"}
+	b := &localBypass{
+		options: options{
+			whitelist:  true,
+			fileLoader: fl,
+		},
+		logger: xlogger.Nop(),
+	}
+	require.NoError(t, b.reload(context.Background()))
+
+	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+
+	// Transient loader failure must preserve existing patterns.
+	fl.data = ""
+	fl.loadErr = io.ErrUnexpectedEOF
+	assert.ErrorIs(t, b.reload(context.Background()), io.ErrUnexpectedEOF)
+	assert.False(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+
+	// Once the loader recovers with an empty file, patterns are cleared.
+	fl.loadErr = nil
+	require.NoError(t, b.reload(context.Background()))
+	assert.True(t, b.Contains(context.Background(), "tcp", "allowed.example:443"))
+}
+
+func TestReload_PartialLoaderError_KeepsPreviousPatterns(t *testing.T) {
+	fl := &mockLoader{data: "file.example\n"}
+	hl := &mockLoader{data: "http.example\n"}
+	b := &localBypass{
+		options: options{
+			whitelist:  true,
+			fileLoader: fl,
+			httpLoader: hl,
+		},
+		logger: xlogger.Nop(),
+	}
+	require.NoError(t, b.reload(context.Background()))
+
+	assert.False(t, b.Contains(context.Background(), "tcp", "file.example:443"))
+	assert.False(t, b.Contains(context.Background(), "tcp", "http.example:443"))
+
+	// If one loader fails, keep the previous pattern set intact.
+	fl.data = ""
+	hl.loadErr = io.ErrUnexpectedEOF
+	assert.ErrorIs(t, b.reload(context.Background()), io.ErrUnexpectedEOF)
+	assert.False(t, b.Contains(context.Background(), "tcp", "file.example:443"))
+	assert.False(t, b.Contains(context.Background(), "tcp", "http.example:443"))
 }
