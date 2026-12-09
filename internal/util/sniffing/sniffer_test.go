@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/iotest"
 	"time"
@@ -1474,5 +1475,77 @@ func TestCopyWebsocketFrame_ReadError(t *testing.T) {
 	err := h.copyWebsocketFrame(io.Discard, r, &bytes.Buffer{}, "client", ro)
 	if err == nil {
 		t.Error("expected error from empty WS frame reader, got nil")
+	}
+}
+
+type closeTrackingConn struct {
+	net.Conn
+	closed atomic.Bool
+}
+
+func (c *closeTrackingConn) Close() error {
+	c.closed.Store(true)
+	return c.Conn.Close()
+}
+
+func TestHandleHTTP_ClosesUpstreamOnNormalReturn(t *testing.T) {
+	upstream, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer upstream.Close()
+
+	go func() {
+		c, err := upstream.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		br := bufio.NewReader(c)
+		if _, err := http.ReadRequest(br); err != nil {
+			return
+		}
+		io.WriteString(c, "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+	}()
+
+	var tracked *closeTrackingConn
+	dial := func(ctx context.Context, network, address string) (net.Conn, error) {
+		c, err := net.Dial("tcp", upstream.Addr().String())
+		if err != nil {
+			return nil, err
+		}
+		tracked = &closeTrackingConn{Conn: c}
+		return tracked, nil
+	}
+
+	clientConn, serverConn := net.Pipe()
+	defer clientConn.Close()
+	defer serverConn.Close()
+
+	h := &Sniffer{}
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- h.HandleHTTP(context.Background(), "tcp", serverConn,
+			WithDial(dial),
+			WithRecorderObject(&xrecorder.HandlerRecorderObject{}),
+			WithLog(xlogger.Nop()),
+		)
+	}()
+
+	if _, err := io.WriteString(clientConn, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"); err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.ReadResponse(bufio.NewReader(clientConn), nil)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	io.ReadAll(resp.Body)
+	resp.Body.Close()
+
+	if err := <-errCh; err != nil {
+		t.Fatalf("HandleHTTP returned: %v", err)
+	}
+	if tracked == nil || !tracked.closed.Load() {
+		t.Fatal("HandleHTTP did not close the upstream connection on return")
 	}
 }

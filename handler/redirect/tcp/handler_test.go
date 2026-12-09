@@ -7,6 +7,8 @@ import (
 	"io"
 	"net"
 	"slices"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -660,5 +662,166 @@ func TestHandler_WhitelistRejectsNonWhitelistedHost(t *testing.T) {
 	}
 	if len(router.hosts) != 0 {
 		t.Fatalf("non-whitelisted host was dialed: %v", router.hosts)
+	}
+}
+
+func TestCaptureReader_StopsAndReleasesBuffer(t *testing.T) {
+	cr := newCaptureReader(strings.NewReader("header-prefix-body-payload"))
+	buf := make([]byte, 14)
+	n, err := io.ReadFull(cr, buf)
+	if err != nil {
+		t.Fatalf("read prefix: %v", err)
+	}
+	if string(buf[:n]) != "header-prefix-" {
+		t.Fatalf("got %q, want %q", buf[:n], "header-prefix-")
+	}
+	if string(cr.Bytes()) != "header-prefix-" {
+		t.Fatalf("captured %q, want %q", cr.Bytes(), "header-prefix-")
+	}
+
+	cr.Stop()
+	if cr.Bytes() != nil {
+		t.Fatalf("expected nil buffer after Stop, got %q", cr.Bytes())
+	}
+
+	rest, err := io.ReadAll(cr)
+	if err != nil {
+		t.Fatalf("read rest: %v", err)
+	}
+	if string(rest) != "body-payload" {
+		t.Fatalf("rest = %q, want %q", rest, "body-payload")
+	}
+	if cr.Bytes() != nil {
+		t.Fatalf("expected nil buffer after reading post-Stop, got %q", cr.Bytes())
+	}
+}
+
+func TestHandler_FallbackDoesNotReplayForwardedHTTPRequest(t *testing.T) {
+	var requests atomic.Int32
+	backend, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer backend.Close()
+
+	go func() {
+		for {
+			c, err := backend.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				buf := make([]byte, 1024)
+				if n, _ := c.Read(buf); n > 0 {
+					requests.Add(1)
+				}
+				// Close without writing an HTTP response so HandleHTTP fails
+				// after the request was already forwarded upstream.
+			}(c)
+		}
+	}()
+
+	h := NewHandler(
+		handler.RouterOption(&dialRouter{target: backend.Addr().String()}),
+		handler.LoggerOption(xlogger.NewLogger()),
+	)
+	if err := h.Init(mdata.NewMetadata(map[string]any{
+		"tproxy":            true,
+		"sniffing":          true,
+		"sniffing.fallback": true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	server := make(chan net.Conn, 1)
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			server <- c
+		}
+	}()
+
+	client, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	conn := <-server
+	defer conn.Close()
+
+	req := "POST /up HTTP/1.1\r\nHost: allowed.example\r\nContent-Length: 4\r\n\r\nbody"
+	if _, err := client.Write([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := h.Handle(context.Background(), conn); err == nil {
+		t.Fatal("expected error when upstream closes without response")
+	}
+	if got := requests.Load(); got != 1 {
+		t.Fatalf("upstream received %d requests, want 1 (must not replay forwarded request)", got)
+	}
+}
+
+func TestHandler_FallbackDoesNotBypassDeniedHost(t *testing.T) {
+	router := &recordingRouter{}
+	// Whitelist allows the destination IP 127.0.0.1, but not secret.test.
+	bp := xbypass.NewBypass(
+		xbypass.WhitelistOption(true),
+		xbypass.MatchersOption([]string{"127.0.0.1"}),
+	)
+
+	h := NewHandler(
+		handler.RouterOption(router),
+		handler.BypassOption(bp),
+		handler.LoggerOption(xlogger.NewLogger()),
+	)
+	if err := h.Init(mdata.NewMetadata(map[string]any{
+		"tproxy":            true,
+		"sniffing":          true,
+		"sniffing.fallback": true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	server := make(chan net.Conn, 1)
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			server <- c
+		}
+	}()
+
+	client, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	conn := <-server
+	defer conn.Close()
+
+	req := "GET / HTTP/1.1\r\nHost: secret.test\r\n\r\n"
+	if _, err := client.Write([]byte(req)); err != nil {
+		t.Fatal(err)
+	}
+
+	err = h.Handle(context.Background(), conn)
+	if !errors.Is(err, xbypass.ErrBypass) {
+		t.Fatalf("Handle returned %v, want ErrBypass", err)
+	}
+	if len(router.hosts) != 0 {
+		t.Fatalf("denied host fell back to raw forwarding and dialed %v", router.hosts)
 	}
 }

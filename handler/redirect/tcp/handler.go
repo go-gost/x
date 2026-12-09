@@ -5,10 +5,13 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-gost/core/bypass"
@@ -221,6 +224,32 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			}
 		}
 
+		// Capture bytes consumed by the sniffer only when sniffingFallback is
+		// enabled, and stop capturing once an upstream dial succeeds so the
+		// buffer does not retain request/stream payloads or replay forwarded
+		// traffic.
+		origConn := conn
+		var capture *captureReader
+		var sniffReader io.Reader = br
+		if h.md.sniffingFallback {
+			capture = newCaptureReader(br)
+			sniffReader = capture
+		}
+		sniffConn := xnet.NewReadWriteConn(sniffReader, origConn, origConn)
+
+		var forwarded bool
+		baseDial := dial
+		dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+			cc, err := baseDial(ctx, network, address)
+			if err == nil && cc != nil {
+				forwarded = true
+				if capture != nil {
+					capture.Stop()
+				}
+			}
+			return cc, err
+		}
+
 		dialTLS := func(ctx context.Context, network, address string, cfg *tls.Config) (net.Conn, error) {
 			return dial(ctx, network, address)
 		}
@@ -238,12 +267,6 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			MitmBypass:          h.md.mitmBypass,
 			ReadTimeout:         h.md.readTimeout,
 		}
-
-		// Capture bytes consumed by the sniffer so we can replay
-		// them when sniffingFallback is enabled.
-		origConn := conn
-		capture := new(bytes.Buffer)
-		sniffConn := xnet.NewReadWriteConn(io.TeeReader(br, capture), origConn, origConn)
 
 		var sniffErr error
 		var handled bool
@@ -283,19 +306,27 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		// original dstAddr — the way every non-HTTP/TLS protocol was handled
 		// before sniffing gained a failure path — unless sniffing.dropUnhandled
 		// asks for it to be dropped. sniffing.fallback only governs what
-		// happens after HTTP/TLS handling itself fails (e.g. an empty SNI,
-		// gost#891).
+		// happens after HTTP/TLS sniffing fails before forwarding and never
+		// overrides a bypass denial.
 		if !handled {
 			if h.md.sniffingDropUnhandled {
 				return fmt.Errorf("sniffing: protocol %q not handled, dropping: %w", proto, xbypass.ErrBypass)
 			}
 			log.Debugf("sniffing: protocol %q not handled, forwarding raw", proto)
-		} else if h.md.sniffingFallback {
+		} else if h.md.sniffingFallback && !forwarded && !errors.Is(sniffErr, xbypass.ErrBypass) {
 			log.Debugf("sniffing(%s) failed, falling back: %v", proto, sniffErr)
 		} else {
 			return sniffErr
 		}
-		conn = xnet.NewReadWriteConn(io.MultiReader(capture, br), origConn, origConn)
+		if capture != nil {
+			if captured := capture.Bytes(); len(captured) > 0 {
+				conn = xnet.NewReadWriteConn(io.MultiReader(bytes.NewReader(captured), br), origConn, origConn)
+			} else {
+				conn = xnet.NewReadWriteConn(br, origConn, origConn)
+			}
+		} else {
+			conn = xnet.NewReadWriteConn(br, origConn, origConn)
+		}
 		// fall through to raw forwarding below
 	}
 
@@ -350,3 +381,48 @@ func (h *redirectHandler) checkRateLimit(addr net.Addr) bool {
 }
 
 func (h *redirectHandler) Close() error { return h.sessionRecorder.Close() }
+
+// captureReader tees bytes read from r into an internal buffer until Stop is
+// called. Once stopped, the buffer is released so subsequent reads pass
+// straight through without buffering.
+type captureReader struct {
+	r       io.Reader
+	mu      sync.Mutex
+	buf     *bytes.Buffer
+	stopped atomic.Bool
+}
+
+func newCaptureReader(r io.Reader) *captureReader {
+	return &captureReader{
+		r:   r,
+		buf: new(bytes.Buffer),
+	}
+}
+
+func (c *captureReader) Read(p []byte) (int, error) {
+	n, err := c.r.Read(p)
+	if n > 0 && !c.stopped.Load() {
+		c.mu.Lock()
+		if c.buf != nil {
+			c.buf.Write(p[:n])
+		}
+		c.mu.Unlock()
+	}
+	return n, err
+}
+
+func (c *captureReader) Stop() {
+	c.stopped.Store(true)
+	c.mu.Lock()
+	c.buf = nil
+	c.mu.Unlock()
+}
+
+func (c *captureReader) Bytes() []byte {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.buf == nil {
+		return nil
+	}
+	return c.buf.Bytes()
+}
