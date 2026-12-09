@@ -36,71 +36,111 @@ type dialResult struct {
 // The caller must close cc when done.
 func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrecorder.HandlerRecorderObject, log logger.Logger, network, proto string) (*dialResult, error) {
 	ctx = ictx.ContextWithRecorderObject(ctx, ro)
-	target := &chain.Node{}
-	if curHop := h.getHop(); curHop != nil {
-		target = curHop.Select(ctx,
-			hop.ProtocolSelectOption(proto),
-		)
+
+	maxTries := h.md.maxTries
+	if maxTries <= 0 {
+		maxTries = 1
 	}
-	if target == nil {
-		log.Error(errNodeNotAvailable)
-		return nil, errNodeNotAvailable
-	}
-	ro.Node = target.Name
-	addr := target.Addr
-	if opts := target.Options(); opts != nil {
-		if opts.Network != "" {
-			network = opts.Network
+	tried := make(map[string]struct{}, maxTries)
+	var lastErr error
+
+	for attempt := 1; attempt <= maxTries; attempt++ {
+		if err := ctx.Err(); err != nil {
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, err
 		}
-	}
-	if network != "unix" {
-		if _, _, err := net.SplitHostPort(addr); err != nil {
-			addr += ":0"
+
+		target := &chain.Node{}
+		if curHop := h.getHop(); curHop != nil {
+			target = curHop.Select(ctx,
+				hop.ProtocolSelectOption(proto),
+			)
 		}
-	}
+		if target == nil {
+			log.Error(errNodeNotAvailable)
+			if lastErr != nil {
+				return nil, lastErr
+			}
+			return nil, errNodeNotAvailable
+		}
 
-	ro.Network = network
-	ro.Host = addr
+		attemptNetwork := network
+		addr := target.Addr
+		if opts := target.Options(); opts != nil {
+			if opts.Network != "" {
+				attemptNetwork = opts.Network
+			}
+		}
+		if attemptNetwork != "unix" {
+			if _, _, err := net.SplitHostPort(addr); err != nil {
+				addr += ":0"
+			}
+		}
 
-	log = log.WithFields(map[string]any{
-		"node":    target.Name,
-		"dst":     addr,
-		"network": network,
-	})
+		// The selector may return a target that was already tried, for
+		// example the hop's last-resort candidate when every node is marked
+		// failed. Dialing it again cannot help, so stop here.
+		key := target.Name + "\x00" + addr
+		if _, ok := tried[key]; ok {
+			break
+		}
+		tried[key] = struct{}{}
 
-	log.Debugf("%s >> %s", conn.RemoteAddr(), addr)
+		ro.Node = target.Name
+		ro.Network = attemptNetwork
+		ro.Host = addr
 
-	var buf bytes.Buffer
-	cc, err := h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), network, addr)
-	ro.Route = buf.String()
-	if err != nil {
-		log.Error(err)
-		// TODO: the router itself may be failed due to the failed node in the router,
-		// the dead marker may be a wrong operation.
+		attemptLog := log.WithFields(map[string]any{
+			"node":    target.Name,
+			"dst":     addr,
+			"network": attemptNetwork,
+		})
+
+		attemptLog.Debugf("%s >> %s", conn.RemoteAddr(), addr)
+
+		var buf bytes.Buffer
+		cc, err := h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), attemptNetwork, addr)
+		ro.Route = buf.String()
+		if err != nil {
+			lastErr = err
+			attemptLog.Error(err)
+			// TODO: the router itself may be failed due to the failed node in the router,
+			// the dead marker may be a wrong operation.
+			if marker := target.Marker(); marker != nil {
+				marker.Mark()
+			}
+			if ctx.Err() != nil {
+				break
+			}
+			continue
+		}
 		if marker := target.Marker(); marker != nil {
-			marker.Mark()
+			marker.Reset()
 		}
-		return nil, err
+
+		cc = proxyproto.WrapClientConn(
+			h.md.proxyProtocol,
+			xctx.SrcAddrFromContext(ctx),
+			xctx.DstAddrFromContext(ctx),
+			cc)
+
+		attemptLog = attemptLog.WithFields(map[string]any{"src": cc.LocalAddr().String(), "dst": cc.RemoteAddr().String()})
+		ro.SrcAddr = cc.LocalAddr().String()
+		ro.DstAddr = cc.RemoteAddr().String()
+
+		return &dialResult{
+			cc:     cc,
+			log:    attemptLog,
+			target: target,
+		}, nil
 	}
-	if marker := target.Marker(); marker != nil {
-		marker.Reset()
+
+	if lastErr != nil {
+		return nil, lastErr
 	}
-
-	cc = proxyproto.WrapClientConn(
-		h.md.proxyProtocol,
-		xctx.SrcAddrFromContext(ctx),
-		xctx.DstAddrFromContext(ctx),
-		cc)
-
-	log = log.WithFields(map[string]any{"src": cc.LocalAddr().String(), "dst": cc.RemoteAddr().String()})
-	ro.SrcAddr = cc.LocalAddr().String()
-	ro.DstAddr = cc.RemoteAddr().String()
-
-	return &dialResult{
-		cc:     cc,
-		log:    log,
-		target: target,
-	}, nil
+	return nil, errNodeNotAvailable
 }
 
 // handleRawForwarding performs node selection, dials the target through the
