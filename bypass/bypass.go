@@ -285,22 +285,33 @@ func (p *localBypass) reload(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	patterns := append(p.options.matchers, v...)
+	patterns := make([]string, 0, len(p.options.matchers)+len(v))
+	patterns = append(patterns, p.options.matchers...)
+	patterns = append(patterns, v...)
 	p.logger.Debugf("load items %d", len(patterns))
 
-	p.mu.Lock()
-	if len(patterns) > 0 {
-		p.patterns = classifyPatterns(patterns, p.logger)
+	var ps *patternSet
+	if len(patterns) > 0 || p.hasExternalLoaders() {
+		ps = classifyPatterns(patterns, p.logger)
 	}
+
+	p.mu.Lock()
+	p.patterns = ps
 	p.mu.Unlock()
 
 	return nil
 }
 
+// hasExternalLoaders reports whether any external pattern source (file, Redis,
+// or HTTP) is configured.
+func (p *localBypass) hasExternalLoaders() bool {
+	return p.options.fileLoader != nil || p.options.redisLoader != nil || p.options.httpLoader != nil
+}
+
 // hasLoaders reports whether any external data source is configured,
 // which determines whether a background reload goroutine is needed.
 func (p *localBypass) hasLoaders() bool {
-	return p.options.fileLoader != nil || p.options.redisLoader != nil || p.options.httpLoader != nil || p.options.period > 0
+	return p.hasExternalLoaders() || p.options.period > 0
 }
 
 // classifyPatterns sorts raw pattern strings into typed matchers.
@@ -359,11 +370,13 @@ func trimDomainRootDot(addr string) string {
 
 // load reads patterns from file, Redis and HTTP loaders if configured.
 func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
+	var errs []error
 	if p.options.fileLoader != nil {
 		if lister, ok := p.options.fileLoader.(loader.Lister); ok {
 			list, er := lister.List(ctx)
 			if er != nil {
 				p.logger.Warnf("file loader: %v", er)
+				errs = append(errs, er)
 			}
 			for _, s := range list {
 				if line := p.parseLine(s); line != "" {
@@ -374,8 +387,12 @@ func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
 			r, er := p.options.fileLoader.Load(ctx)
 			if er != nil {
 				p.logger.Warnf("file loader: %v", er)
+				errs = append(errs, er)
 			}
-			if v, _ := p.parsePatterns(r); v != nil {
+			if v, er := p.parsePatterns(r); er != nil {
+				p.logger.Warnf("file loader: %v", er)
+				errs = append(errs, er)
+			} else if v != nil {
 				patterns = append(patterns, v...)
 			}
 		}
@@ -385,14 +402,19 @@ func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
 			list, er := lister.List(ctx)
 			if er != nil {
 				p.logger.Warnf("redis loader: %v", er)
+				errs = append(errs, er)
 			}
 			patterns = append(patterns, list...)
 		} else {
 			r, er := p.options.redisLoader.Load(ctx)
 			if er != nil {
 				p.logger.Warnf("redis loader: %v", er)
+				errs = append(errs, er)
 			}
-			if v, _ := p.parsePatterns(r); v != nil {
+			if v, er := p.parsePatterns(r); er != nil {
+				p.logger.Warnf("redis loader: %v", er)
+				errs = append(errs, er)
+			} else if v != nil {
 				patterns = append(patterns, v...)
 			}
 		}
@@ -401,12 +423,17 @@ func (p *localBypass) load(ctx context.Context) (patterns []string, err error) {
 		r, er := p.options.httpLoader.Load(ctx)
 		if er != nil {
 			p.logger.Warnf("http loader: %v", er)
+			errs = append(errs, er)
 		}
-		if v, _ := p.parsePatterns(r); v != nil {
+		if v, er := p.parsePatterns(r); er != nil {
+			p.logger.Warnf("http loader: %v", er)
+			errs = append(errs, er)
+		} else if v != nil {
 			patterns = append(patterns, v...)
 		}
 	}
 
+	err = errors.Join(errs...)
 	return
 }
 
@@ -473,8 +500,9 @@ func (p *localBypass) decide(network string, addr, host string) bypassDecision {
 			hit = p.patterns.matchAny(host)
 		}
 		matched = matched && hit
-	} else if p.options.network == "" {
-		// A bypass with no predicates has no base match.
+	} else if p.options.network == "" || p.hasExternalLoaders() || len(p.options.matchers) > 0 {
+		// A bypass with no predicates, or with address sources that have not
+		// yet loaded patterns, has no base match.
 		matched = false
 	}
 
