@@ -94,6 +94,11 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, network string, conn net.Conn,
 		host         string
 		upstreamHost string
 	)
+	defer func() {
+		if cc != nil {
+			cc.Close()
+		}
+	}()
 
 	for {
 		// Authorize this request against the bypass in effect now. Doing it
@@ -109,9 +114,6 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, network string, conn net.Conn,
 			ro.Host = host
 		}
 		if err := ho.CheckBypass(ctx, network, host); err != nil {
-			if cc != nil {
-				cc.Close()
-			}
 			return err
 		}
 
