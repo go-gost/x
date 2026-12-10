@@ -167,6 +167,13 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		return xbypass.ErrBypass
 	}
 
+	// The host this flow is routed by, when sniffing names one. Fallback dials
+	// below target the destination IP but must keep being decided by the host
+	// the flow was authorized for, or a hostname rule silently becomes a direct
+	// connection. Written and read on this goroutine only: the sniffer dials
+	// inline.
+	var routeHost string
+
 	if h.md.sniffing {
 		if h.md.sniffingTimeout > 0 {
 			conn.SetReadDeadline(time.Now().Add(h.md.sniffingTimeout))
@@ -180,16 +187,24 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			conn.SetReadDeadline(time.Time{})
 		}
 
+		// routeHostFor names the flow the way the caller asked for it: the
+		// sniffed host with the destination port, which is what bypass and hop
+		// rules match.
+		routeHostFor := func(address string) string {
+			host, _, _ := net.SplitHostPort(address)
+			if host == "" {
+				host = address
+			}
+			_, port, _ := net.SplitHostPort(dstAddr.String())
+			return net.JoinHostPort(strings.Trim(host, "[]"), port)
+		}
+
 		dial := func(ctx context.Context, network, address string) (net.Conn, error) {
 			var cc net.Conn
 			var err error
 			if address != "" {
-				host, _, _ := net.SplitHostPort(address)
-				if host == "" {
-					host = address
-				}
-				_, port, _ := net.SplitHostPort(dstAddr.String())
-				address = net.JoinHostPort(strings.Trim(host, "[]"), port)
+				routeHost = routeHostFor(address)
+				address = routeHost
 				ro.Host = address
 
 				var buf bytes.Buffer
@@ -204,6 +219,9 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 				if h.options.Bypass != nil && h.options.Bypass.Contains(ctx, "tcp", dstAddr.String(), bypass.WithService(h.options.Service)) {
 					return nil, xbypass.ErrBypass
 				}
+				if routeHost != "" {
+					ctx = ictx.ContextWithRouteHost(ctx, routeHost)
+				}
 				var buf bytes.Buffer
 				cc, err = h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), "tcp", dstAddr.String())
 				ro.Route = buf.String()
@@ -217,6 +235,12 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		// hostname bypass and recording still run beforehand.
 		if h.md.sniffingDialOriginalDst {
 			dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				if address != "" {
+					routeHost = routeHostFor(address)
+				}
+				if routeHost != "" {
+					ctx = ictx.ContextWithRouteHost(ctx, routeHost)
+				}
 				var buf bytes.Buffer
 				cc, err := h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), "tcp", dstAddr.String())
 				ro.Route = buf.String()
@@ -341,6 +365,13 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 	}
 
 	log.Debugf("%s >> %s", conn.RemoteAddr(), dstAddr)
+
+	// Raw forwarding still answers for the host the flow was sniffed for: a
+	// hostname rule must keep deciding the route even though the dialed
+	// address is the destination IP.
+	if routeHost != "" {
+		ctx = ictx.ContextWithRouteHost(ctx, routeHost)
+	}
 
 	var buf bytes.Buffer
 	cc, err := h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), dstAddr.Network(), dstAddr.String())
