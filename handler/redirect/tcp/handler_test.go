@@ -946,3 +946,67 @@ func TestHandler_NoHostFallbackHasNoRouteHost(t *testing.T) {
 		t.Fatalf("a flow with no sniffed host carried route host %q", calls[0].routeHost)
 	}
 }
+
+// When sniffing.dialOriginalDst is enabled, the handler dials the original
+// destination IP directly, but must still carry the sniffed host so hostname
+// rules on the chain hop continue to match.
+func TestHandler_DialOriginalDstKeepsRouteHost(t *testing.T) {
+	router := &routeHostRouter{}
+	h := NewHandler(handler.RouterOption(router), handler.LoggerOption(xlogger.NewLogger()))
+	if err := h.Init(mdata.NewMetadata(map[string]any{
+		"tproxy":                   true,
+		"sniffing":                 true,
+		"sniffing.dialOriginalDst": true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	server := make(chan net.Conn, 1)
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			server <- c
+		}
+	}()
+
+	client, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	conn := <-server
+	defer conn.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.Handle(context.Background(), conn)
+	}()
+
+	if _, err := client.Write(tlsClientHello(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not return")
+	}
+
+	if len(router.calls) != 1 {
+		t.Fatalf("got %d dials %v, want 1 dial to original dst", len(router.calls), router.calls)
+	}
+	if got := hostOf(t, router.calls[0].addr); got != "127.0.0.1" {
+		t.Fatalf("dial went to %q, want the destination IP", got)
+	}
+	_, port, _ := net.SplitHostPort(l.Addr().String())
+	want := net.JoinHostPort("example.com", port)
+	if router.calls[0].routeHost != want {
+		t.Fatalf("dial routed by %q, want %q", router.calls[0].routeHost, want)
+	}
+}

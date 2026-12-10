@@ -15,6 +15,16 @@ func ContextWithRouteHost(ctx context.Context, host string) context.Context {
 	return context.WithValue(ctx, routeHostKey{}, host)
 }
 
+// ContextWithoutRouteHost drops a routing host stored on ctx. Router.Dial uses
+// it after consuming the route host so nested dials (nameserver lookups or
+// upstream node transports) do not inherit the outer flow's routing host.
+func ContextWithoutRouteHost(ctx context.Context) context.Context {
+	if RouteHostFromContext(ctx) == "" {
+		return ctx
+	}
+	return context.WithValue(ctx, routeHostKey{}, "")
+}
+
 // RouteHostFromContext returns the routing host stored in ctx, or "".
 func RouteHostFromContext(ctx context.Context) string {
 	v, _ := ctx.Value(routeHostKey{}).(string)

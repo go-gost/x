@@ -21,4 +21,14 @@ func TestRouteHost(t *testing.T) {
 	if got := RouteHostFromContext(ContextWithRouteHost(ctx, "")); got != "example.com:443" {
 		t.Fatalf("ContextWithRouteHost(ctx, \"\") replaced the host with %q", got)
 	}
+
+	// ContextWithoutRouteHost clears an existing host so nested dials do not
+	// inherit it, and is a no-op when no host is set.
+	cleared := ContextWithoutRouteHost(ctx)
+	if got := RouteHostFromContext(cleared); got != "" {
+		t.Fatalf("RouteHostFromContext(cleared) = %q, want empty", got)
+	}
+	if got := ContextWithoutRouteHost(context.Background()); got != context.Background() {
+		t.Fatalf("ContextWithoutRouteHost(background) allocated an unnecessary child context")
+	}
 }

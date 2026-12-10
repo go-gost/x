@@ -34,11 +34,13 @@ func (c *routeHostChainer) Route(ctx context.Context, network, address string, o
 // recordRoute is a route with no nodes: it reports the address the router
 // asked it to dial and returns a conn that never talks to the network.
 type recordRoute struct {
-	dialed []string
+	dialed     []string
+	routeHosts []string
 }
 
 func (r *recordRoute) Dial(ctx context.Context, network, address string, opts ...chain.DialOption) (net.Conn, error) {
 	r.dialed = append(r.dialed, address)
+	r.routeHosts = append(r.routeHosts, ictx.RouteHostFromContext(ctx))
 	return &testConn{}, nil
 }
 
@@ -106,4 +108,17 @@ func TestRouterDialRecordsRouteHost(t *testing.T) {
 	conn.Close()
 
 	require.Equal(t, []string{"example.com"}, rec.data, "the recorder must name what decided the route")
+}
+
+func TestRouterDialClearsRouteHostForDownstream(t *testing.T) {
+	rt := &recordRoute{}
+	c := &routeHostChainer{route: rt}
+	r := newRouteHostRouter(t, c, nil)
+
+	conn, err := r.Dial(ictx.ContextWithRouteHost(context.Background(), "example.com:443"), "tcp", "203.0.113.9:443")
+	require.NoError(t, err)
+	conn.Close()
+
+	require.Equal(t, []string{"example.com:443"}, c.hosts, "outer route must be decided by the caller's host")
+	require.Equal(t, []string{""}, rt.routeHosts, "downstream route.Dial must not inherit the outer route host")
 }

@@ -69,7 +69,8 @@ func (r *Router) Close() error {
 // For UDP networks the returned connection is wrapped as a PacketConn if the
 // underlying transport does not already implement net.PacketConn.
 func (r *Router) Dial(ctx context.Context, network, address string, opts ...chain.DialOption) (conn net.Conn, err error) {
-	host := routeHost(ctx, address)
+	rh := routeHost(ctx, address)
+	host := rh
 	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
 		host = h
 	}
@@ -79,7 +80,10 @@ func (r *Router) Dial(ctx context.Context, network, address string, opts ...chai
 		"sid": xctx.SidFromContext(ctx),
 	})
 
-	conn, err = r.dial(ctx, network, address, log, opts...)
+	// Clear routeHost before resolving or dialing through the chain so nested
+	// Router.Dial calls (e.g. a DoH/DoT resolver or upstream node transport)
+	// do not inherit the outer flow's routing host.
+	conn, err = r.dial(ictx.ContextWithoutRouteHost(ctx), network, address, rh, log, opts...)
 	if err != nil {
 		r.record(ctx, recorder.RecorderServiceRouterDialAddressError, []byte(host))
 		return
@@ -106,7 +110,7 @@ func (r *Router) record(ctx context.Context, name string, data []byte) error {
 	return nil
 }
 
-func (r *Router) dial(ctx context.Context, network, address string, log logger.Logger, callerOpts ...chain.DialOption) (conn net.Conn, err error) {
+func (r *Router) dial(ctx context.Context, network, address, host string, log logger.Logger, callerOpts ...chain.DialOption) (conn net.Conn, err error) {
 	count := r.options.Retries + 1
 	if count <= 0 {
 		count = 1
@@ -141,7 +145,7 @@ func (r *Router) dial(ctx context.Context, network, address string, log logger.L
 
 			var route chain.Route
 			if r.options.Chain != nil {
-				route = r.options.Chain.Route(ctx, network, ipAddr, chain.WithHostRouteOption(routeHost(ctx, address)))
+				route = r.options.Chain.Route(ctx, network, ipAddr, chain.WithHostRouteOption(host))
 			}
 
 			if buf == nil {
