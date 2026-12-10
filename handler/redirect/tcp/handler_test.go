@@ -16,6 +16,7 @@ import (
 	"github.com/go-gost/core/handler"
 	dissector "github.com/go-gost/tls-dissector"
 	xbypass "github.com/go-gost/x/bypass"
+	ictx "github.com/go-gost/x/internal/ctx"
 	xlogger "github.com/go-gost/x/logger"
 	mdata "github.com/go-gost/x/metadata"
 )
@@ -823,5 +824,189 @@ func TestHandler_FallbackDoesNotBypassDeniedHost(t *testing.T) {
 	}
 	if len(router.hosts) != 0 {
 		t.Fatalf("denied host fell back to raw forwarding and dialed %v", router.hosts)
+	}
+}
+
+// dialCall records what one Router.Dial was given: the address being dialed and
+// the host the caller routed by (empty when the address already is that host).
+type dialCall struct{ addr, routeHost string }
+
+type routeHostRouter struct{ calls []dialCall }
+
+func (r *routeHostRouter) Options() *chain.RouterOptions { return nil }
+func (r *routeHostRouter) Dial(ctx context.Context, _ string, addr string, _ ...chain.DialOption) (net.Conn, error) {
+	r.calls = append(r.calls, dialCall{addr: addr, routeHost: ictx.RouteHostFromContext(ctx)})
+	return nil, errStubDial
+}
+func (r *routeHostRouter) Bind(context.Context, string, string, ...chain.BindOption) (net.Listener, error) {
+	return nil, errors.New("bind failed")
+}
+
+func hostOf(t *testing.T, addr string) string {
+	t.Helper()
+	host, _, err := net.SplitHostPort(addr)
+	if err != nil {
+		t.Fatalf("split %q: %v", addr, err)
+	}
+	return host
+}
+
+// runSniffed feeds payload through a tproxy handler whose router fails every
+// dial, and returns the dials the handler attempted.
+func runSniffed(t *testing.T, payload []byte, fallback bool) []dialCall {
+	t.Helper()
+	router := &routeHostRouter{}
+	h := NewHandler(handler.RouterOption(router), handler.LoggerOption(xlogger.NewLogger()))
+	if err := h.Init(mdata.NewMetadata(map[string]any{
+		"tproxy":            true,
+		"sniffing":          true,
+		"sniffing.fallback": fallback,
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	server := make(chan net.Conn, 1)
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			server <- c
+		}
+	}()
+
+	client, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	conn := <-server
+	defer conn.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.Handle(context.Background(), conn)
+	}()
+
+	if _, err := client.Write(payload); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not return")
+	}
+	return router.calls
+}
+
+// A hostname rule can only hold if a fallback that dials the resolved IP still
+// routes by the name the flow was authorized for; otherwise the proxy attempt
+// failing turns into a direct connection.
+func TestHandler_FallbackKeepsRouteHost(t *testing.T) {
+	calls := runSniffed(t, tlsClientHello(t, "example.com"), true)
+	if len(calls) != 3 {
+		t.Fatalf("got %d dials %v, want 3: sniffed host, fallback, raw forward", len(calls), calls)
+	}
+	if got := hostOf(t, calls[0].addr); got != "example.com" {
+		t.Fatalf("first dial went to %q, want the sniffed host", got)
+	}
+	if calls[0].routeHost != "" {
+		t.Fatalf("first dial carried route host %q; its address already names the flow", calls[0].routeHost)
+	}
+	_, port, _ := net.SplitHostPort(calls[0].addr)
+	for i, c := range calls[1:] {
+		if got := hostOf(t, c.addr); got != "127.0.0.1" {
+			t.Fatalf("fallback dial %d went to %q, want the destination IP", i+2, got)
+		}
+		if got := hostOf(t, c.routeHost); got != "example.com" {
+			t.Fatalf("fallback dial %d routed by %q, want example.com", i+2, got)
+		}
+		if _, rport, _ := net.SplitHostPort(c.routeHost); rport != port {
+			t.Fatalf("fallback dial %d routed by port %q, want %q", i+2, rport, port)
+		}
+	}
+}
+
+// A flow with no sniffed host has no name to preserve: raw forwarding to the
+// destination keeps deciding the route by its address.
+func TestHandler_NoHostFallbackHasNoRouteHost(t *testing.T) {
+	calls := runSniffed(t, []byte("SSH-2.0-gost\r\n"), true)
+	if len(calls) != 1 {
+		t.Fatalf("got %d dials %v, want 1 raw forward", len(calls), calls)
+	}
+	if got := hostOf(t, calls[0].addr); got != "127.0.0.1" {
+		t.Fatalf("raw forward went to %q, want the destination IP", got)
+	}
+	if calls[0].routeHost != "" {
+		t.Fatalf("a flow with no sniffed host carried route host %q", calls[0].routeHost)
+	}
+}
+
+// When sniffing.dialOriginalDst is enabled, the handler dials the original
+// destination IP directly, but must still carry the sniffed host so hostname
+// rules on the chain hop continue to match.
+func TestHandler_DialOriginalDstKeepsRouteHost(t *testing.T) {
+	router := &routeHostRouter{}
+	h := NewHandler(handler.RouterOption(router), handler.LoggerOption(xlogger.NewLogger()))
+	if err := h.Init(mdata.NewMetadata(map[string]any{
+		"tproxy":                   true,
+		"sniffing":                 true,
+		"sniffing.dialOriginalDst": true,
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	l, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer l.Close()
+
+	server := make(chan net.Conn, 1)
+	go func() {
+		if c, err := l.Accept(); err == nil {
+			server <- c
+		}
+	}()
+
+	client, err := net.Dial("tcp", l.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer client.Close()
+
+	conn := <-server
+	defer conn.Close()
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		h.Handle(context.Background(), conn)
+	}()
+
+	if _, err := client.Write(tlsClientHello(t, "example.com")); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("handler did not return")
+	}
+
+	if len(router.calls) != 1 {
+		t.Fatalf("got %d dials %v, want 1 dial to original dst", len(router.calls), router.calls)
+	}
+	if got := hostOf(t, router.calls[0].addr); got != "127.0.0.1" {
+		t.Fatalf("dial went to %q, want the destination IP", got)
+	}
+	_, port, _ := net.SplitHostPort(l.Addr().String())
+	want := net.JoinHostPort("example.com", port)
+	if router.calls[0].routeHost != want {
+		t.Fatalf("dial routed by %q, want %q", router.calls[0].routeHost, want)
 	}
 }
