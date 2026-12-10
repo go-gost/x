@@ -167,12 +167,13 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		return xbypass.ErrBypass
 	}
 
-	// The host this flow is routed by, when sniffing names one. Fallback dials
-	// below target the destination IP but must keep being decided by the host
-	// the flow was authorized for, or a hostname rule silently becomes a direct
-	// connection. Written and read on this goroutine only: the sniffer dials
-	// inline.
-	var routeHost string
+	// The host this connection's fallbacks are routed by, when sniffing names
+	// one. Fallback dials below target the destination IP but must keep being
+	// decided by the host the flow was authorized for, or a hostname rule
+	// silently becomes a direct connection. Atomic because a cleartext HTTP/2
+	// connection dials from one goroutine per stream; the raw-forward path
+	// below reads whatever the last dial named.
+	var sniffedRouteHost atomic.Value // string
 
 	if h.md.sniffing {
 		if h.md.sniffingTimeout > 0 {
@@ -202,10 +203,14 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		dial := func(ctx context.Context, network, address string) (net.Conn, error) {
 			var cc net.Conn
 			var err error
+			// The host this call routes by, kept per call: concurrent streams of
+			// one HTTP/2 connection must never borrow each other's host.
+			var host string
 			if address != "" {
-				routeHost = routeHostFor(address)
-				address = routeHost
+				host = routeHostFor(address)
+				address = host
 				ro.Host = address
+				sniffedRouteHost.Store(host)
 
 				var buf bytes.Buffer
 				cc, err = h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), "tcp", address)
@@ -219,8 +224,8 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 				if h.options.Bypass != nil && h.options.Bypass.Contains(ctx, "tcp", dstAddr.String(), bypass.WithService(h.options.Service)) {
 					return nil, xbypass.ErrBypass
 				}
-				if routeHost != "" {
-					ctx = ictx.ContextWithRouteHost(ctx, routeHost)
+				if host != "" {
+					ctx = ictx.ContextWithRouteHost(ctx, host)
 				}
 				var buf bytes.Buffer
 				cc, err = h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), "tcp", dstAddr.String())
@@ -235,11 +240,13 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		// hostname bypass and recording still run beforehand.
 		if h.md.sniffingDialOriginalDst {
 			dial = func(ctx context.Context, network, address string) (net.Conn, error) {
+				var host string
 				if address != "" {
-					routeHost = routeHostFor(address)
+					host = routeHostFor(address)
+					sniffedRouteHost.Store(host)
 				}
-				if routeHost != "" {
-					ctx = ictx.ContextWithRouteHost(ctx, routeHost)
+				if host != "" {
+					ctx = ictx.ContextWithRouteHost(ctx, host)
 				}
 				var buf bytes.Buffer
 				cc, err := h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), "tcp", dstAddr.String())
@@ -369,8 +376,8 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 	// Raw forwarding still answers for the host the flow was sniffed for: a
 	// hostname rule must keep deciding the route even though the dialed
 	// address is the destination IP.
-	if routeHost != "" {
-		ctx = ictx.ContextWithRouteHost(ctx, routeHost)
+	if host, _ := sniffedRouteHost.Load().(string); host != "" {
+		ctx = ictx.ContextWithRouteHost(ctx, host)
 	}
 
 	var buf bytes.Buffer
