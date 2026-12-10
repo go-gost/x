@@ -69,8 +69,8 @@ func (r *Router) Close() error {
 // For UDP networks the returned connection is wrapped as a PacketConn if the
 // underlying transport does not already implement net.PacketConn.
 func (r *Router) Dial(ctx context.Context, network, address string, opts ...chain.DialOption) (conn net.Conn, err error) {
-	host := address
-	if h, _, _ := net.SplitHostPort(address); h != "" {
+	host := routeHost(ctx, address)
+	if h, _, err := net.SplitHostPort(host); err == nil && h != "" {
 		host = h
 	}
 	r.record(ctx, recorder.RecorderServiceRouterDialAddress, []byte(host))
@@ -141,7 +141,7 @@ func (r *Router) dial(ctx context.Context, network, address string, log logger.L
 
 			var route chain.Route
 			if r.options.Chain != nil {
-				route = r.options.Chain.Route(ctx, network, ipAddr, chain.WithHostRouteOption(address))
+				route = r.options.Chain.Route(ctx, network, ipAddr, chain.WithHostRouteOption(routeHost(ctx, address)))
 			}
 
 			if buf == nil {
@@ -258,6 +258,17 @@ func (r *Router) Bind(ctx context.Context, network, address string, opts ...chai
 	}
 
 	return
+}
+
+// routeHost returns the host the caller routed by when one was carried on the
+// dial context, or the dialed address itself. A fallback that dials an IP it
+// already resolved must still be decided by the name the caller asked for, or
+// a hostname rule silently turns into a direct connection.
+func routeHost(ctx context.Context, address string) string {
+	if v := ictx.RouteHostFromContext(ctx); v != "" {
+		return v
+	}
+	return address
 }
 
 func routePath(route chain.Route) (path []*chain.Node) {
