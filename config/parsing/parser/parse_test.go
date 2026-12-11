@@ -514,11 +514,6 @@ func TestParse_APIFlagCredentialsOverrideConfigFile(t *testing.T) {
 func TestParse_ExpandEnv(t *testing.T) {
 	t.Setenv("GOST_TEST_SERVICE_ADDR", "127.0.0.1:18080")
 
-	file := filepath.Join(t.TempDir(), "config.yaml")
-	if err := os.WriteFile(file, []byte("services:\n- name: service-0\n  addr: ${GOST_TEST_SERVICE_ADDR}\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-
 	for _, tt := range []struct {
 		name      string
 		expandEnv bool
@@ -528,6 +523,11 @@ func TestParse_ExpandEnv(t *testing.T) {
 		{name: "enabled", expandEnv: true, want: "127.0.0.1:18080"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			// A fresh path per subtest, since ConfigFile() is global state.
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte("services:\n- name: service-0\n  addr: ${GOST_TEST_SERVICE_ADDR}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
 			Init(Args{CfgFiles: []string{file}, ExpandEnv: tt.expandEnv})
 
 			cfg, err := Parse()
@@ -540,7 +540,33 @@ func TestParse_ExpandEnv(t *testing.T) {
 			if got := cfg.Services[0].Addr; got != tt.want {
 				t.Fatalf("service address = %q, want %q", got, tt.want)
 			}
+			// An expanded file must not become the API save target.
+			if recorded := config.ConfigFile() == file; recorded == tt.expandEnv {
+				t.Fatalf("ConfigFile() recorded = %v, want %v", recorded, !tt.expandEnv)
+			}
 		})
+	}
+}
+
+func TestExpandEnvRefs(t *testing.T) {
+	t.Setenv("GOST_TEST_SET", "value")
+	os.Unsetenv("GOST_TEST_UNSET")
+
+	for _, tt := range []struct{ in, want string }{
+		{"${GOST_TEST_SET}", "value"},
+		{"a-${GOST_TEST_SET}-b", "a-value-b"},
+		{"${GOST_TEST_UNSET}", "${GOST_TEST_UNSET}"},
+		{"$${GOST_TEST_SET}", "${GOST_TEST_SET}"},
+		{"$GOST_TEST_SET", "$GOST_TEST_SET"},
+		{"$1", "$1"},
+		{"pa$$word", "pa$$word"},
+		{"$$", "$$"},
+		{"${1}", "${1}"},
+		{"${}", "${}"},
+	} {
+		if got := expandEnvRefs(tt.in); got != tt.want {
+			t.Errorf("expandEnvRefs(%q) = %q, want %q", tt.in, got, tt.want)
+		}
 	}
 }
 
