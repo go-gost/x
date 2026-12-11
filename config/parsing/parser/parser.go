@@ -53,7 +53,8 @@ type Args struct {
 	// values in local configuration sources (files, stdin, inline JSON)
 	// before they are decoded. See expandEnv for the exact rules. HTTP(S)
 	// sources are never expanded. Expanded files are not recorded as the
-	// config file, so the API does not save over the template.
+	// config file and are marked as templates, so the API does not save
+	// over them unless an explicit path is given.
 	ExpandEnv bool
 
 	// Services is the list of service definitions from -L flags.
@@ -297,12 +298,14 @@ func readConfig(cfgFile string, expandEnv bool) (*config.Config, error) {
 		}
 	} else if expandEnv { // file, expanded
 		// Read and expand here rather than via cfg.ReadFile so the path is
-		// not recorded as config.ConfigFile(); otherwise POST /config would
-		// overwrite the template with the expanded values.
+		// not recorded as config.ConfigFile(), and mark it as a template so
+		// POST /config does not overwrite it through its gost.yaml/gost.json
+		// fallback either.
 		data, err := os.ReadFile(cfgFile)
 		if err != nil {
 			return nil, err
 		}
+		config.MarkTemplateFile(cfgFile)
 		format := strings.TrimPrefix(filepath.Ext(cfgFile), ".") // force format from extension, as ReadFile does
 		if err := cfg.Read(strings.NewReader(expandEnvRefs(string(data))), format); err != nil {
 			return nil, err
