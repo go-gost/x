@@ -1,7 +1,6 @@
 package parser
 
 import (
-	"bufio"
 	"bytes"
 	"encoding/json"
 	"fmt"
@@ -11,6 +10,8 @@ import (
 	"net/url"
 	"os"
 	"path"
+	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -48,6 +49,14 @@ type Args struct {
 	// Multiple sources are merged left-to-right.
 	CfgFiles []string
 
+	// ExpandEnv substitutes ${NAME} references with environment variable
+	// values in local configuration sources (files, stdin, inline JSON)
+	// before they are decoded. See expandEnv for the exact rules. HTTP(S)
+	// sources are never expanded. Expanded files are not recorded as the
+	// config file and are marked as templates, so the API does not save
+	// over them unless an explicit path is given.
+	ExpandEnv bool
+
 	// Services is the list of service definitions from -L flags.
 	Services []string
 
@@ -79,7 +88,7 @@ func (p *parser) Parse() (*config.Config, error) {
 		if cfgFile == "" {
 			continue
 		}
-		fcfg, err := readConfig(cfgFile)
+		fcfg, err := readConfig(cfgFile, p.args.ExpandEnv)
 		if err != nil {
 			return nil, err
 		}
@@ -254,30 +263,51 @@ func applyMetricsAddr(cfg *config.MetricsConfig, addr string) {
 
 // readConfig reads a single configuration source, which may be "-" (stdin),
 // an HTTP(S) URL, an inline JSON string starting with "{", or a file path.
-func readConfig(cfgFile string) (*config.Config, error) {
+func readConfig(cfgFile string, expandEnv bool) (*config.Config, error) {
 	cfg := &config.Config{}
 
 	if cfgFile == "-" { // stdin
-		br := bufio.NewReader(os.Stdin)
-		b, err := br.Peek(1)
+		data, err := io.ReadAll(os.Stdin)
 		if err != nil {
 			return nil, err
 		}
-		if b[0] == '{' {
-			if err := cfg.Read(br, "json"); err != nil {
-				return nil, err
-			}
-		} else {
-			if err := cfg.Read(br, "yaml"); err != nil {
-				return nil, err
-			}
+		if len(data) == 0 {
+			return nil, fmt.Errorf("read config from stdin: %w", io.EOF)
 		}
-	} else if strings.HasPrefix(cfgFile, "{") && strings.HasSuffix(cfgFile, "}") { // inline
-		if err := json.Unmarshal([]byte(cfgFile), cfg); err != nil {
+		if expandEnv {
+			data = []byte(expandEnvRefs(string(data)))
+		}
+		format := "yaml"
+		if len(data) > 0 && data[0] == '{' {
+			format = "json"
+		}
+		if err := cfg.Read(bytes.NewReader(data), format); err != nil {
 			return nil, err
 		}
-	} else if isHTTPURL(cfgFile) { // URL
+	} else if strings.HasPrefix(cfgFile, "{") && strings.HasSuffix(cfgFile, "}") { // inline
+		data := cfgFile
+		if expandEnv {
+			data = expandEnvRefs(data)
+		}
+		if err := json.Unmarshal([]byte(data), cfg); err != nil {
+			return nil, err
+		}
+	} else if isHTTPURL(cfgFile) { // URL; never expanded, see Args.ExpandEnv
 		if err := readConfigFromURL(cfgFile, cfg); err != nil {
+			return nil, err
+		}
+	} else if expandEnv { // file, expanded
+		// Read and expand here rather than via cfg.ReadFile so the path is
+		// not recorded as config.ConfigFile(), and mark it as a template so
+		// POST /config does not overwrite it through its gost.yaml/gost.json
+		// fallback either.
+		data, err := os.ReadFile(cfgFile)
+		if err != nil {
+			return nil, err
+		}
+		config.MarkTemplateFile(cfgFile)
+		format := strings.TrimPrefix(filepath.Ext(cfgFile), ".") // force format from extension, as ReadFile does
+		if err := cfg.Read(strings.NewReader(expandEnvRefs(string(data))), format); err != nil {
 			return nil, err
 		}
 	} else {
@@ -287,6 +317,31 @@ func readConfig(cfgFile string) (*config.Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// envRef matches ${NAME} and its escaped form $${NAME}.
+var envRef = regexp.MustCompile(`\$(\$?)\{([A-Za-z_][A-Za-z0-9_]*)\}`)
+
+// expandEnvRefs replaces ${NAME} in s with the value of environment variable
+// NAME. Unlike os.ExpandEnv it leaves everything else alone:
+//   - unbraced forms such as $1, $name and $$ are not touched, so regex
+//     replacement templates and passwords containing '$' survive;
+//   - ${NAME} is left as-is when NAME is not set;
+//   - $${NAME} is an escape and yields the literal ${NAME}.
+//
+// Substitution is textual and happens before decoding, so a value containing
+// quotes or newlines can change the structure of the document.
+func expandEnvRefs(s string) string {
+	return envRef.ReplaceAllStringFunc(s, func(m string) string {
+		sub := envRef.FindStringSubmatch(m)
+		if sub[1] != "" { // $${NAME} -> literal ${NAME}
+			return m[1:]
+		}
+		if v, ok := os.LookupEnv(sub[2]); ok {
+			return v
+		}
+		return m
+	})
 }
 
 // isHTTPURL reports whether s is an HTTP or HTTPS URL.
@@ -327,7 +382,6 @@ func readConfigFromURL(urlStr string, cfg *config.Config) error {
 	if len(data) > maxConfigSize {
 		return fmt.Errorf("config from %s exceeds maximum size %d", sanitizeURL(urlStr), maxConfigSize)
 	}
-
 	format := detectFormat(resp.Header.Get("Content-Type"), urlStr)
 
 	if err := cfg.Read(bytes.NewReader(data), format); err != nil {

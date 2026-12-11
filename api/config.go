@@ -170,6 +170,17 @@ func saveConfig(ctx *gin.Context) {
 			file = "gost.json"
 		}
 	}
+	// Never let an implicit save overwrite a template that was loaded with
+	// environment variable expansion: its ${NAME} placeholders would be
+	// replaced by the expanded values (possibly secrets).
+	if req.Path == "" && config.IsTemplateFile(file) {
+		writeError(ctx, &Error{
+			statusCode: http.StatusConflict,
+			Code:       ErrCodeSaveConfigFailed,
+			Msg:        fmt.Sprintf("refusing to overwrite %s: it was loaded as a template with environment variable expansion; pass ?path= to save elsewhere", file),
+		})
+		return
+	}
 	switch strings.ToLower(req.Format) {
 	case "json":
 		req.Format = "json"
