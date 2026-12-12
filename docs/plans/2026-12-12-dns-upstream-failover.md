@@ -1,6 +1,6 @@
 # DNS upstream failover Implementation Plan
 
-> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [ ]`) syntax for tracking.
+> **For agentic workers:** REQUIRED SUB-SKILL: Use superpowers:subagent-driven-development (recommended) or superpowers:executing-plans to implement this plan task-by-task. Steps use checkbox (`- [x]`) syntax for tracking.
 
 **Goal:** Make the DNS handler try every eligible upstream once per query (sync and async-refresh paths), mark failed nodes so the hop selector skips them, stop renewing a cache entry before its refresh succeeds, and answer SERVFAIL instead of dropping the connection when all upstreams fail.
 
@@ -8,7 +8,7 @@
 
 **Tech Stack:** Go, `github.com/miekg/dns`, existing `selector.Marker` / `hop.Hop` interfaces, testify-free table tests in the same style as `handler_test.go`.
 
-**Spec:** pi gateway investigation 2026-12-12 (memory note `home-pi-gost-gateway-dns`, section "DNS 选择器 + 异步刷新缺陷"). Real-world trigger: `8.8.4.4` upstream not in `bypass-gfw` → direct dial timeouts; round-robin kept selecting it; expired cache entries were renewed before refresh and served stale ECS (domestic `61.170.218.0/24`) while the background refresh failed silently.
+**Spec:** gateway investigation, 2026-12-12. Real-world trigger: one configured upstream (a public resolver) was missing from the bypass allowlist, so chain routing sent its queries direct and they timed out; round-robin kept selecting it; expired cache entries were renewed before refresh and served stale answers while the background refresh failed silently.
 
 ## Global Constraints
 
@@ -42,7 +42,7 @@
   - `func (h *dnsHandler) candidates(ctx context.Context, addr string) []*chain.Node` — eligible nodes in try-order: hop-selected node first, then the remaining `Nodes()` in list order, skipping nodes without an exchanger and skipping duplicates of the selected node. If the hop is nil or selects nil, fall back to all `Nodes()` with exchangers; if `Nodes()` is unavailable (hop is not a `NodeList`), fall back to the single selected node (or empty).
   - `func (h *dnsHandler) exchangeAll(ctx context.Context, nodes []*chain.Node, mq *dns.Msg, log logger.Logger) (*dns.Msg, error)` — tries each node's exchanger in order; on success resets that node's marker and returns the reply; on failure marks that node's marker and continues; returns the last error when all fail. Stores successful replies in cache via existing `exchange` (which already calls `cache.Store`).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 In `handler_test.go` add a helper that builds a two-node hop where `selectFn` always returns node `bad` (exchanger always errors), `Nodes()` returns `[bad, good]`, and `good` answers. Tests:
 
@@ -77,12 +77,12 @@ func TestCandidates_SelectedFirstThenRest(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `cd x && go test ./handler/dns/ -run 'TestExchangeAll|TestCandidates|TestRequest_SyncFailover' -count=1 -v`
 Expected: FAIL — `exchangeAll`/`candidates` undefined (compile error is the expected red for new functions).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 In `handler.go`:
 
@@ -100,12 +100,12 @@ In `handler.go`:
    - Async branch: goroutine calls `h.exchangeAll(context.WithoutCancel(ctx), nodes, &mq, log)` (no `RefreshTTL` here — Task 2 owns renewal timing; for this task simply remove the premature `RefreshTTL` call so staleness is honest even before Task 2).
    - Sync branch: `mr, err = h.exchangeAll(ctxWithBuffer, nodes, &mq, log)`; keep `ro.Route = buf.String()`; on error return err for now (Task 3 converts to SERVFAIL). Set `ro.Host` to the first candidate's addr (preserve recorder semantics) — or to the succeeding node's addr when known; simplest: set to `nodes[0]` addr and leave Route buffer as the diagnostic channel. Document choice in code comment via existing log lines, no new fields.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `cd x && go test ./handler/dns/ -count=1`
 Expected: PASS (all pre-existing tests plus new ones; `TestRequest_AsyncRefresh`/`TestRequest_AsyncExchangeError` still pass because async still returns stale immediately).
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 cd x && go vet ./handler/dns/ && git add handler/dns/handler.go handler/dns/handler_test.go
@@ -133,7 +133,7 @@ git commit -m "fix(dns): fail over across upstreams and mark failed nodes"
 - Consumes: `Cache.Store` (unchanged), `exchangeAll` from Task 1.
 - Produces: `func (c *Cache) Touch(key CacheKey)` — resets `item.ts = time.Now()` **only if the entry still exists**; semantics identical to today's `RefreshTTL` body, but callers must invoke it only after a successful refresh. Keep `RefreshTTL` (other callers may exist — grep first; if the DNS handler is the only caller, remove `RefreshTTL` in this task and replace with `Touch`; if other callers exist, keep both and document).
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 ```go
 // cache_test.go
@@ -161,12 +161,12 @@ func TestRequest_AsyncRefreshSuccessRenews(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `cd x && go test ./handler/dns/ ./internal/util/resolver/ -run 'AsyncRefresh|Touch' -count=1 -v`
 Expected: FAIL — `Touch` undefined; and `TestRequest_AsyncRefreshFailureDoesNotRenew` fails because today's premature `RefreshTTL` renews the entry (next request hits fresh cache with the old answer).
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 1. `cache.go`: add `Touch` (same body as `RefreshTTL`). Grep `RefreshTTL` callers; if only `handler/dns` uses it, delete `RefreshTTL` and update that sole caller; otherwise keep `RefreshTTL` and note both in a comment.
 2. `handler.go` async branch: remove the pre-refresh `RefreshTTL`/`Touch` call. Goroutine becomes:
@@ -183,12 +183,12 @@ go func() {
 
 Note `exchangeAll`→`exchange` already `Store`s the fresh reply, which resets the timestamp itself; `Touch` after success is then belt-and-braces for the single-question case and harmless. Keep it for parity with the old renewal point; if Store already renewed, Touch is a no-op in effect. (If implementing shows Store makes Touch redundant, keep Touch anyway — it documents intent and covers a future Store-skip path.)
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `cd x && go test ./handler/dns/ ./internal/util/resolver/ -count=1`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 cd x && go vet ./handler/dns/ ./internal/util/resolver/ && git add handler/dns internal/util/resolver
@@ -215,7 +215,7 @@ git commit -m "fix(dns): renew cache entry only after successful async refresh"
 - Consumes: `exchangeAll` from Task 1.
 - Produces: when the sync path exhausts all candidates, `request` returns a packed SERVFAIL `dns.Msg` (`SetReply` + `Rcode = dns.RcodeServerFailure`, same ID/question) with error `nil`. `Handle` records it as a normal reply (the existing `err != nil` recorder branch is not taken).
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 ```go
 func TestRequest_AllUpstreamsFailReturnsSERVFAIL(t *testing.T) {
@@ -230,12 +230,12 @@ func TestHandle_AllUpstreamsFailWritesSERVFAIL(t *testing.T) {
 }
 ```
 
-- [ ] **Step 2: Run tests to verify they fail**
+- [x] **Step 2: Run tests to verify they fail**
 
 Run: `cd x && go test ./handler/dns/ -run 'SERVFAIL' -count=1 -v`
 Expected: FAIL — today `request` returns `(nil, err)` and `Handle` writes nothing.
 
-- [ ] **Step 3: Implement**
+- [x] **Step 3: Implement**
 
 In the sync branch of `request`, on `exchangeAll` error:
 
@@ -248,12 +248,12 @@ return h.packResponse(mr)
 
 Do not apply SERVFAIL to the `exchange not found` (no candidates) case or to unpack/empty-question errors — those stay errors. Set `ro.Route` from the buffer as today so recorder diagnostics still show the attempted routes.
 
-- [ ] **Step 4: Run tests to verify they pass**
+- [x] **Step 4: Run tests to verify they pass**
 
 Run: `cd x && go test ./handler/dns/ -count=1 && go vet ./handler/dns/`
 Expected: PASS.
 
-- [ ] **Step 5: Commit**
+- [x] **Step 5: Commit**
 
 ```bash
 cd x && git add handler/dns/handler.go handler/dns/handler_test.go
@@ -280,16 +280,16 @@ git commit -m "fix(dns): answer SERVFAIL when every upstream fails"
 - Consumes: Tasks 1–3.
 - Produces: green `go test ./...` for the `x` module (or at minimum `./handler/dns/ ./internal/util/resolver/ ./hop/ ./selector/` plus `go build ./...`), and completed records.
 
-- [ ] **Step 1: Run the module verification**
+- [x] **Step 1: Run the module verification**
 
 Run: `cd x && go build ./... && go vet ./... && go test ./handler/dns/ ./internal/util/resolver/ ./hop/ ./selector/ -count=1`
 Expected: all PASS. If unrelated pre-existing failures appear (see `git status` — `hop/hop_test.go` already has local modifications), report them by name; do not silently include them in this change's commits.
 
-- [ ] **Step 2: Fill implementation records**
+- [x] **Step 2: Fill implementation records**
 
 For each task record above: date/status, repo + commit SHA (`git -C x rev-parse HEAD` per task commit), files changed, tests/commands + results, review findings and fixes, deferred items. Commit the plan update with the final task.
 
-- [ ] **Step 3: Commit**
+- [x] **Step 3: Commit**
 
 ```bash
 cd x && git add docs/plans/2026-12-12-dns-upstream-failover.md
@@ -302,4 +302,15 @@ git commit -m "docs: record DNS failover implementation"
 - Files changed: this plan file only.
 - Tests/commands: `go build ./...` clean; `go vet ./...` clean; `go test ./handler/dns/ ./internal/util/resolver/ ./hop/ ./selector/ -count=1` all PASS (dns 0.47s, resolver 0.007s, hop 1.76s, selector 0.097s). Pre-existing local modification `hop/hop_test.go` (not part of this change) left untouched; three commits contain only `handler/dns` + `internal/util/resolver` files (540 insertions is `git diff HEAD~3` including that pre-existing hop test file — this plan's own diff is handler/dns 91 lines changed, resolver cache 6 lines).
 - Review findings/fixes: none outstanding; `RefreshTTL` had a single caller so the rename to `Touch` is safe; `selectExchanger` retained (used by tests / kept for compatibility, now unused by `request` — no, it is still referenced by existing tests; production path uses `candidates`).
-- Deferred: pi deployment (binary rollout + re-verify `8.8.4.4`/`regioninfo-pa` redis entries survive) is an ops step outside this repo, tracked in memory note `home-pi-gost-gateway-dns`. Not pushed.
+- Deferred: production deployment (binary rollout) is an ops step outside this repo. Not pushed.
+
+## Post-review follow-up (2026-12-12, `f045e39`)
+
+Reviewer verdict: APPROVE WITH NITS (no blockers). Addressed in `f045e39`:
+
+- Upstream SERVFAIL/REFUSED replies now fail over (mark + next candidate, no cache poisoning); NXDOMAIN stays success.
+- `candidates()` no longer resurrects hop-excluded nodes: nil selection → empty set; currently-failed retry nodes skipped (selected node exempt for the hop last-resort path); dedup by exchanger name.
+- Async refresh coalesced per cache key (`tryStartRefresh`/`finishRefresh`); `Touch` guarded to the store-skipped (`ttl<0`) case; stale-comment corrected.
+- `ro.Host` records the winning upstream (`exchangeAllNode`); dead `selectExchanger` deleted and its tests migrated to `candidates` cases; added async-failover, reset-clears-mark, recorder-host and candidate edge-case tests; `answerBytes` made goroutine-safe; `-race` clean.
+
+Deliberately not changed (documented tradeoffs): `ro.Route` still reflects only the last dial attempt (shared-router buffer semantics); `exchange not found` (no candidates) still returns an error rather than SERVFAIL, per Task 3 scope.
