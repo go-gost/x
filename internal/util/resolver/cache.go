@@ -188,8 +188,10 @@ func (c *Cache) Store(ctx context.Context, key CacheKey, mr *dns.Msg, ttl time.D
 	}
 }
 
-// RefreshTTL resets the timestamp on a cached entry, extending its TTL.
-func (c *Cache) RefreshTTL(key CacheKey) {
+// Touch resets the timestamp on a cached entry, extending its TTL.
+// Callers must invoke it only after a successful refresh: touching an
+// entry whose refresh failed would keep serving stale data indefinitely.
+func (c *Cache) Touch(key CacheKey) {
 	c.mu.Lock()
 	item, ok := c.entries[key]
 	if ok {

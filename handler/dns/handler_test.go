@@ -8,6 +8,7 @@ import (
 	"net"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -18,9 +19,9 @@ import (
 	"github.com/go-gost/core/hosts"
 	"github.com/go-gost/core/limiter/rate"
 	"github.com/go-gost/core/logger"
+	resolver_util "github.com/go-gost/x/internal/util/resolver"
 	xlogger "github.com/go-gost/x/logger"
 	xmd "github.com/go-gost/x/metadata"
-	resolver_util "github.com/go-gost/x/internal/util/resolver"
 	xrecorder "github.com/go-gost/x/recorder"
 	"github.com/go-gost/x/resolver/exchanger"
 	"github.com/miekg/dns"
@@ -185,19 +186,22 @@ func newStringConn(data []byte) *stringConn {
 	}
 }
 
-func (c *stringConn) Read(b []byte) (int, error)               { return c.readBuf.Read(b) }
-func (c *stringConn) Write(b []byte) (int, error)              { return c.writeBuf.Write(b) }
-func (c *stringConn) Close() error                              { return nil }
-func (c *stringConn) LocalAddr() net.Addr                       { return c.local }
-func (c *stringConn) RemoteAddr() net.Addr                      { return c.remote }
-func (c *stringConn) SetDeadline(t time.Time) error             { return nil }
-func (c *stringConn) SetReadDeadline(t time.Time) error         { return nil }
-func (c *stringConn) SetWriteDeadline(t time.Time) error        { return nil }
+func (c *stringConn) Read(b []byte) (int, error)         { return c.readBuf.Read(b) }
+func (c *stringConn) Write(b []byte) (int, error)        { return c.writeBuf.Write(b) }
+func (c *stringConn) Close() error                       { return nil }
+func (c *stringConn) LocalAddr() net.Addr                { return c.local }
+func (c *stringConn) RemoteAddr() net.Addr               { return c.remote }
+func (c *stringConn) SetDeadline(t time.Time) error      { return nil }
+func (c *stringConn) SetReadDeadline(t time.Time) error  { return nil }
+func (c *stringConn) SetWriteDeadline(t time.Time) error { return nil }
 
 // slowConn blocks on Read for the given duration.
 type slowConn struct{ readDelay time.Duration }
 
-func (c *slowConn) Read(b []byte) (int, error)  { time.Sleep(c.readDelay); return 0, errors.New("timeout") }
+func (c *slowConn) Read(b []byte) (int, error) {
+	time.Sleep(c.readDelay)
+	return 0, errors.New("timeout")
+}
 func (c *slowConn) Write(b []byte) (int, error) { return len(b), nil }
 func (c *slowConn) Close() error                { return nil }
 func (c *slowConn) LocalAddr() net.Addr {
@@ -206,9 +210,9 @@ func (c *slowConn) LocalAddr() net.Addr {
 func (c *slowConn) RemoteAddr() net.Addr {
 	return &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 12345}
 }
-func (c *slowConn) SetDeadline(t time.Time) error             { return nil }
-func (c *slowConn) SetReadDeadline(t time.Time) error         { return nil }
-func (c *slowConn) SetWriteDeadline(t time.Time) error        { return nil }
+func (c *slowConn) SetDeadline(t time.Time) error      { return nil }
+func (c *slowConn) SetReadDeadline(t time.Time) error  { return nil }
+func (c *slowConn) SetWriteDeadline(t time.Time) error { return nil }
 
 // ---------------------------------------------------------------------------
 // Tests: parseMetadata
@@ -462,48 +466,52 @@ func TestCheckRateLimit_NoLimiterForKey(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Tests: selectExchanger
+// Tests: candidates (selection edge cases)
 // ---------------------------------------------------------------------------
 
-func TestSelectExchanger_NilHop(t *testing.T) {
+func TestCandidates_NilHop(t *testing.T) {
 	h := newInitdHandler()
 	h.hop = nil
-	if ex := h.selectExchanger(context.Background(), "example.com"); ex != nil {
-		t.Error("expected nil for nil hop")
+	if got := h.candidates(context.Background(), "example.com"); len(got) != 0 {
+		t.Errorf("candidates = %v, want empty for nil hop", got)
 	}
 }
 
-func TestSelectExchanger_NoNode(t *testing.T) {
+func TestCandidates_NoNodeSelected(t *testing.T) {
 	h := newInitdHandler()
 	h.hop = &mockHop{}
-	if ex := h.selectExchanger(context.Background(), "example.com"); ex != nil {
-		t.Error("expected nil when hop returns no node")
+	if got := h.candidates(context.Background(), "example.com"); len(got) != 0 {
+		t.Errorf("candidates = %v, want empty when hop selects nothing", got)
 	}
 }
 
-func TestSelectExchanger_FoundNode(t *testing.T) {
-	mockEx := &mockExchanger{addr: "udp://8.8.8.8:53"}
-	h := newInitdHandler()
-	h.hop = &mockHop{
-		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
-			return chain.NewNode("ns1", "udp://8.8.8.8:53")
-		},
-	}
-	h.exchangers["ns1"] = mockEx
-	if ex := h.selectExchanger(context.Background(), "example.com"); ex != mockEx {
-		t.Error("expected mock exchanger")
-	}
-}
-
-func TestSelectExchanger_NodeNotInExchangers(t *testing.T) {
+func TestCandidates_SelectedWithoutExchangerExcluded(t *testing.T) {
 	h := newInitdHandler()
 	h.hop = &mockHop{
 		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
 			return chain.NewNode("unknown", "udp://8.8.8.8:53")
 		},
 	}
-	if ex := h.selectExchanger(context.Background(), "example.com"); ex != nil {
-		t.Error("expected nil for unknown node")
+	if got := h.candidates(context.Background(), "example.com"); len(got) != 0 {
+		t.Errorf("candidates = %v, want empty for selected node without exchanger", got)
+	}
+}
+
+func TestCandidates_DedupByName(t *testing.T) {
+	// Two distinct node objects sharing a name (hop-group copies) must
+	// yield one candidate: exchangers are keyed by name.
+	a1 := chain.NewNode("a", "udp://1.1.1.1:53")
+	a2 := chain.NewNode("a", "udp://1.1.1.1:53")
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes: []*chain.Node{a1, a2},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return a1
+		},
+	}
+	h.exchangers["a"] = &mockExchanger{addr: a1.Addr}
+	if got := h.candidates(context.Background(), "example.com"); len(got) != 1 {
+		t.Errorf("candidates = %v, want exactly one (dedup by name)", got)
 	}
 }
 
@@ -845,6 +853,817 @@ func TestRequest_ExchangeSuccess(t *testing.T) {
 // Tests: Handle (integration)
 // ---------------------------------------------------------------------------
 
+// answerBytes packs a minimal A-record reply. It must stay goroutine-safe:
+// mock exchangers invoke it from background refresh goroutines, where
+// t.Fatalf (FailNow) is invalid — a pack failure panics via mustNewRR
+// instead, which still fails the test loudly.
+func answerBytes(t *testing.T, name, ip string) []byte {
+	t.Helper()
+	q := new(dns.Msg)
+	q.SetQuestion(name, dns.TypeA)
+	resp := q.Copy()
+	resp.Answer = []dns.RR{mustNewRR(name + " 60 IN A " + ip)}
+	b, err := resp.Pack()
+	if err != nil {
+		panic(err)
+	}
+	return b
+}
+
+func TestCandidates_SelectedFirstThenRest(t *testing.T) {
+	nodes := []*chain.Node{
+		chain.NewNode("a", "udp://1.1.1.1:53"),
+		chain.NewNode("b", "udp://2.2.2.2:53"),
+		chain.NewNode("c", "udp://3.3.3.3:53"),
+	}
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes: nodes,
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return nodes[1]
+		},
+	}
+	for _, n := range nodes {
+		h.exchangers[n.Name] = &mockExchanger{addr: n.Addr}
+	}
+	got := h.candidates(context.Background(), "example.com")
+	if len(got) != 3 {
+		t.Fatalf("len(candidates) = %d, want 3", len(got))
+	}
+	want := []string{"b", "a", "c"}
+	for i, n := range got {
+		if n.Name != want[i] {
+			t.Errorf("candidates[%d] = %q, want %q", i, n.Name, want[i])
+		}
+	}
+}
+
+func TestCandidates_SkipsNodesWithoutExchanger(t *testing.T) {
+	nodes := []*chain.Node{
+		chain.NewNode("a", "udp://1.1.1.1:53"),
+		chain.NewNode("b", "udp://2.2.2.2:53"),
+	}
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes: nodes,
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return nodes[0]
+		},
+	}
+	h.exchangers["a"] = &mockExchanger{addr: nodes[0].Addr}
+	// "b" deliberately has no exchanger.
+	got := h.candidates(context.Background(), "example.com")
+	if len(got) != 1 || got[0].Name != "a" {
+		t.Fatalf("candidates = %v, want only [a]", got)
+	}
+}
+
+func TestExchangeAll_TriesInOrderAndMarksFailures(t *testing.T) {
+	bad := chain.NewNode("bad", "udp://8.8.4.4:53")
+	good := chain.NewNode("good", "udp://8.8.8.8:53")
+	query := new(dns.Msg)
+	query.SetQuestion("failover.example.com.", dns.TypeA)
+
+	h := newInitdHandler()
+	h.exchangers["bad"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return nil, errors.New("upstream unreachable")
+		},
+		addr: "udp://8.8.4.4:53",
+	}
+	h.exchangers["good"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return answerBytes(t, "failover.example.com.", "10.0.0.1"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	mr, err := h.exchangeAll(context.Background(), []*chain.Node{bad, good}, query, nopLog())
+	if err != nil {
+		t.Fatalf("exchangeAll: %v", err)
+	}
+	if len(mr.Answer) != 1 {
+		t.Fatalf("len(Answer) = %d, want 1", len(mr.Answer))
+	}
+	if bad.Marker().Count() < 1 {
+		t.Errorf("bad marker count = %d, want >= 1", bad.Marker().Count())
+	}
+	if good.Marker().Count() != 0 {
+		t.Errorf("good marker count = %d, want 0", good.Marker().Count())
+	}
+}
+
+func TestExchangeAll_AllFailMarksEveryNode(t *testing.T) {
+	a := chain.NewNode("a", "udp://1.1.1.1:53")
+	b := chain.NewNode("b", "udp://2.2.2.2:53")
+	query := new(dns.Msg)
+	query.SetQuestion("allfail.example.com.", dns.TypeA)
+
+	h := newInitdHandler()
+	for _, n := range []*chain.Node{a, b} {
+		h.exchangers[n.Name] = &mockExchanger{
+			exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+				return nil, errors.New("upstream unreachable")
+			},
+			addr: n.Addr,
+		}
+	}
+
+	mr, err := h.exchangeAll(context.Background(), []*chain.Node{a, b}, query, nopLog())
+	if err == nil {
+		t.Fatal("expected error when all upstreams fail")
+	}
+	if mr != nil {
+		t.Error("expected nil response when all upstreams fail")
+	}
+	if a.Marker().Count() < 1 || b.Marker().Count() < 1 {
+		t.Errorf("markers a=%d b=%d, want both >= 1", a.Marker().Count(), b.Marker().Count())
+	}
+}
+
+func TestRequest_SyncFailoverToNextUpstream(t *testing.T) {
+	bad := chain.NewNode("bad", "udp://8.8.4.4:53")
+	good := chain.NewNode("good", "udp://8.8.8.8:53")
+
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes: []*chain.Node{bad, good},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return bad
+		},
+	}
+	h.exchangers["bad"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return nil, errors.New("upstream unreachable")
+		},
+		addr: "udp://8.8.4.4:53",
+	}
+	h.exchangers["good"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return answerBytes(t, "failover.example.com.", "10.0.0.1"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	reply, err := h.request(context.Background(), packDNSQuery("failover.example.com.", dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	mr := new(dns.Msg)
+	if err := mr.Unpack(reply); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if len(mr.Answer) != 1 {
+		t.Errorf("len(Answer) = %d, want 1 (failover)", len(mr.Answer))
+	}
+	if bad.Marker().Count() < 1 {
+		t.Errorf("bad marker count = %d, want >= 1", bad.Marker().Count())
+	}
+}
+
+func TestRequest_AsyncRefreshFailureDoesNotRenew(t *testing.T) {
+	const name = "async-norenew.example.com."
+
+	h := newInitdHandler()
+	h.md.async = true
+	h.md.ttl = 30 * time.Second
+
+	q := new(dns.Msg)
+	q.SetQuestion(name, dns.TypeA)
+	respMsg := q.Copy()
+	respMsg.Answer = []dns.RR{mustNewRR(name + " 300 IN A 10.0.0.1")}
+	key := resolver_util.NewCacheKey(&q.Question[0])
+	h.cache.Store(context.Background(), key, respMsg, time.Nanosecond)
+	time.Sleep(5 * time.Millisecond) // entry expired
+
+	done := make(chan struct{}, 16)
+	var mu sync.Mutex
+	fail := true
+	calls := 0
+	mockEx := &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			mu.Lock()
+			f := fail
+			calls++
+			mu.Unlock()
+			if f {
+				select {
+				case done <- struct{}{}:
+				default:
+				}
+				return nil, errors.New("upstream unreachable")
+			}
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+			return answerBytes(t, name, "10.0.0.2"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	h.hop = &mockHop{
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return chain.NewNode("ns1", "udp://8.8.8.8:53")
+		},
+	}
+	h.exchangers["ns1"] = mockEx
+
+	// First request: stale served immediately, background refresh fails.
+	reply, err := h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	mr := new(dns.Msg)
+	if err := mr.Unpack(reply); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if len(mr.Answer) != 1 {
+		t.Fatalf("len(Answer) = %d, want 1 (stale)", len(mr.Answer))
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async exchange did not run within timeout")
+	}
+	// Give the goroutine a moment to finish its error path.
+	time.Sleep(20 * time.Millisecond)
+
+	// Upstream recovers with a NEW answer. The entry stayed expired, so
+	// the next request must trigger another background exchange that
+	// succeeds and stores 10.0.0.2; the request after that returns the
+	// fresh cached value. If the failed refresh had renewed the entry,
+	// the second request would take the fresh-cache path, no exchange
+	// would run, and 10.0.0.2 would never appear.
+	mu.Lock()
+	fail = false
+	mu.Unlock()
+
+	reply, err = h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("second request: %v", err)
+	}
+	// Second request may still return the stale answer immediately
+	// (async semantics); what matters is that a background exchange ran.
+	// Poll the call counter: the exchanger is invoked by the background
+	// goroutine, possibly after this request returned.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		c := calls
+		mu.Unlock()
+		if c >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no background exchange after failed refresh (calls=%d): entry was renewed despite failure", c)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // let Store land
+
+	reply, err = h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("third request: %v", err)
+	}
+	mr = new(dns.Msg)
+	if err := mr.Unpack(reply); err != nil {
+		t.Fatalf("unpack third: %v", err)
+	}
+	if len(mr.Answer) != 1 {
+		t.Fatalf("len(Answer) = %d, want 1", len(mr.Answer))
+	}
+	a, ok := mr.Answer[0].(*dns.A)
+	if !ok {
+		t.Fatal("expected A record")
+	}
+	if !a.A.Equal(net.ParseIP("10.0.0.2")) {
+		t.Errorf("third answer IP = %v, want 10.0.0.2 (entry must not have been renewed by the failed refresh)", a.A)
+	}
+}
+
+func TestRequest_AllUpstreamsFailReturnsSERVFAIL(t *testing.T) {
+	a := chain.NewNode("a", "udp://1.1.1.1:53")
+	b := chain.NewNode("b", "udp://2.2.2.2:53")
+
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes: []*chain.Node{a, b},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return a
+		},
+	}
+	for _, n := range []*chain.Node{a, b} {
+		h.exchangers[n.Name] = &mockExchanger{
+			exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+				return nil, errors.New("upstream unreachable")
+			},
+			addr: n.Addr,
+		}
+	}
+
+	reply, err := h.request(context.Background(), packDNSQuery("servfail.example.com.", dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("request: %v (all-upstream failure must return a SERVFAIL reply, not an error)", err)
+	}
+	mr := new(dns.Msg)
+	if err := mr.Unpack(reply); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if mr.Rcode != dns.RcodeServerFailure {
+		t.Errorf("Rcode = %d, want SERVFAIL (%d)", mr.Rcode, dns.RcodeServerFailure)
+	}
+	if len(mr.Question) != 1 || mr.Question[0].Name != "servfail.example.com." {
+		t.Errorf("Question = %v, want servfail.example.com.", mr.Question)
+	}
+	if a.Marker().Count() < 1 || b.Marker().Count() < 1 {
+		t.Errorf("markers a=%d b=%d, want both >= 1", a.Marker().Count(), b.Marker().Count())
+	}
+}
+
+func TestHandle_AllUpstreamsFailWritesSERVFAIL(t *testing.T) {
+	mockEx := &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return nil, errors.New("upstream unreachable")
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return chain.NewNode("ns1", "udp://8.8.8.8:53")
+		},
+	}
+	h.exchangers["ns1"] = mockEx
+
+	conn := newStringConn(packDNSQuery("dead.example.com.", dns.TypeA))
+	if err := h.Handle(context.Background(), conn); err != nil {
+		t.Fatalf("Handle: %v (SERVFAIL must be written, not an error)", err)
+	}
+	written := conn.writeBuf.Bytes()
+	if len(written) == 0 {
+		t.Fatal("expected SERVFAIL response written to conn")
+	}
+	mr := new(dns.Msg)
+	if err := mr.Unpack(written); err != nil {
+		t.Fatalf("unpack response: %v", err)
+	}
+	if mr.Rcode != dns.RcodeServerFailure {
+		t.Errorf("Rcode = %d, want SERVFAIL", mr.Rcode)
+	}
+}
+
+func TestExchangeAll_ServfailReplyFailsOver(t *testing.T) {
+	bad := chain.NewNode("bad", "udp://8.8.4.4:53")
+	good := chain.NewNode("good", "udp://8.8.8.8:53")
+	query := new(dns.Msg)
+	query.SetQuestion("servfailover.example.com.", dns.TypeA)
+
+	h := newInitdHandler()
+	h.exchangers["bad"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			m := new(dns.Msg)
+			m.SetReply(query)
+			m.Rcode = dns.RcodeServerFailure
+			return m.Pack()
+		},
+		addr: "udp://8.8.4.4:53",
+	}
+	h.exchangers["good"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return answerBytes(t, "servfailover.example.com.", "10.0.0.1"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	mr, err := h.exchangeAll(context.Background(), []*chain.Node{bad, good}, query, nopLog())
+	if err != nil {
+		t.Fatalf("exchangeAll: %v", err)
+	}
+	if len(mr.Answer) != 1 {
+		t.Fatalf("len(Answer) = %d, want 1 (failover past SERVFAIL upstream)", len(mr.Answer))
+	}
+	if bad.Marker().Count() < 1 {
+		t.Errorf("bad marker count = %d, want >= 1 (SERVFAIL upstream must be marked)", bad.Marker().Count())
+	}
+	// The SERVFAIL reply must not have poisoned the cache: a fresh load
+	// must not return an empty-answer SERVFAIL entry for this name.
+	q := new(dns.Msg)
+	q.SetQuestion("servfailover.example.com.", dns.TypeA)
+	if cached, _ := h.cache.Load(context.Background(), resolver_util.NewCacheKey(&q.Question[0])); cached != nil && len(cached.Answer) == 0 {
+		t.Error("SERVFAIL upstream reply was cached (empty answer)")
+	}
+}
+
+func TestExchangeAll_NXDOMAINIsSuccess(t *testing.T) {
+	only := chain.NewNode("only", "udp://8.8.8.8:53")
+	query := new(dns.Msg)
+	query.SetQuestion("nx.example.com.", dns.TypeA)
+
+	h := newInitdHandler()
+	h.exchangers["only"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			m := new(dns.Msg)
+			m.SetReply(query)
+			m.Rcode = dns.RcodeNameError
+			return m.Pack()
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	mr, err := h.exchangeAll(context.Background(), []*chain.Node{only}, query, nopLog())
+	if err != nil {
+		t.Fatalf("exchangeAll: %v (NXDOMAIN is a legitimate success)", err)
+	}
+	if mr.Rcode != dns.RcodeNameError {
+		t.Errorf("Rcode = %d, want NXDOMAIN", mr.Rcode)
+	}
+	if only.Marker().Count() != 0 {
+		t.Errorf("marker count = %d, want 0 (NXDOMAIN must not mark)", only.Marker().Count())
+	}
+}
+
+func TestCandidates_RespectsHopExclusions(t *testing.T) {
+	// Hop-level bypass excludes the whole hop: Select returns nil and the
+	// candidate list must not resurrect bypassed nodes.
+	bypassed := &mockHop{
+		nodes: []*chain.Node{
+			chain.NewNode("a", "udp://1.1.1.1:53"),
+			chain.NewNode("b", "udp://2.2.2.2:53"),
+		},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node { return nil },
+	}
+	h := newInitdHandler()
+	h.hop = bypassed
+	for _, n := range bypassed.nodes {
+		h.exchangers[n.Name] = &mockExchanger{addr: n.Addr}
+	}
+	if got := h.candidates(context.Background(), "x.example.com"); len(got) != 0 {
+		t.Errorf("hop-bypassed candidates = %v, want empty", got)
+	}
+
+	// Node-level bypass: Select returns the allowed node only; the
+	// bypassed node (unmarked!) must not appear as a retry.
+	allowed := chain.NewNode("ok", "udp://1.1.1.1:53")
+	nodeBypassed := chain.NewNode("bypassed", "udp://2.2.2.2:53",
+		chain.BypassNodeOption(&mockBypass{
+			containsFn: func(ctx context.Context, network, addr string) bool {
+				return addr == "x.example.com"
+			},
+		}),
+	)
+	failed := chain.NewNode("failed", "udp://3.3.3.3:53")
+	failed.Marker().Mark()
+	h.hop = &mockHop{
+		nodes: []*chain.Node{nodeBypassed, failed, allowed},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return allowed
+		},
+	}
+	h.exchangers["ok"] = &mockExchanger{addr: allowed.Addr}
+	h.exchangers["bypassed"] = &mockExchanger{addr: nodeBypassed.Addr}
+	h.exchangers["failed"] = &mockExchanger{addr: failed.Addr}
+	got := h.candidates(context.Background(), "x.example.com")
+	if len(got) != 1 || got[0].Name != "ok" {
+		t.Errorf("candidates = %v, want only [ok]", got)
+	}
+}
+
+func TestCandidates_RespectsFailTimeoutAndMaxFails(t *testing.T) {
+	selected := chain.NewNode("a", "udp://1.1.1.1:53")
+
+	// Node with maxFails=2 marked once is NOT yet failed and must remain eligible.
+	belowMax := chain.NewNode("b", "udp://2.2.2.2:53",
+		chain.MetadataNodeOption(xmd.NewMetadata(map[string]any{"maxFails": 2})),
+	)
+	belowMax.Marker().Mark()
+
+	// Node with short failTimeout recovers once the timeout elapses, even
+	// though Marker().Count() is still > 0.
+	expired := chain.NewNode("c", "udp://3.3.3.3:53",
+		chain.MetadataNodeOption(xmd.NewMetadata(map[string]any{"failTimeout": "1ms"})),
+	)
+	expired.Marker().Mark()
+	time.Sleep(5 * time.Millisecond)
+
+	// Node still within failTimeout and at maxFails is skipped.
+	stillFailed := chain.NewNode("d", "udp://4.4.4.4:53",
+		chain.MetadataNodeOption(xmd.NewMetadata(map[string]any{"failTimeout": "1m"})),
+	)
+	stillFailed.Marker().Mark()
+
+	nodes := []*chain.Node{selected, belowMax, expired, stillFailed}
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes:    nodes,
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node { return selected },
+	}
+	for _, n := range nodes {
+		h.exchangers[n.Name] = &mockExchanger{addr: n.Addr}
+	}
+
+	got := h.candidates(context.Background(), "example.com")
+	want := []string{"a", "b", "c"}
+	if len(got) != len(want) {
+		t.Fatalf("len(candidates) = %d (%v), want %v", len(got), got, want)
+	}
+	for i, w := range want {
+		if got[i].Name != w {
+			t.Errorf("candidates[%d] = %q, want %q", i, got[i].Name, w)
+		}
+	}
+}
+
+func TestCandidates_AllFailedLastResortIncludesOtherNodes(t *testing.T) {
+	a := chain.NewNode("a", "udp://1.1.1.1:53")
+	b := chain.NewNode("b", "udp://2.2.2.2:53")
+	a.Marker().Mark()
+	b.Marker().Mark()
+
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes:    []*chain.Node{a, b},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node { return a },
+	}
+	h.exchangers["a"] = &mockExchanger{addr: a.Addr}
+	h.exchangers["b"] = &mockExchanger{addr: b.Addr}
+
+	got := h.candidates(context.Background(), "example.com")
+	if len(got) != 2 || got[0].Name != "a" || got[1].Name != "b" {
+		t.Fatalf("candidates = %v, want [a b] when hop falls back to a failed node", got)
+	}
+}
+
+func TestExchangeAll_ContextCanceledDoesNotMarkNodes(t *testing.T) {
+	a := chain.NewNode("a", "udp://1.1.1.1:53")
+	b := chain.NewNode("b", "udp://2.2.2.2:53")
+	query := new(dns.Msg)
+	query.SetQuestion("cancel.example.com.", dns.TypeA)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	var bCalls atomic.Int32
+
+	h := newInitdHandler()
+	h.exchangers["a"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			cancel()
+			return nil, ctx.Err()
+		},
+		addr: a.Addr,
+	}
+	h.exchangers["b"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			bCalls.Add(1)
+			return answerBytes(t, "cancel.example.com.", "10.0.0.1"), nil
+		},
+		addr: b.Addr,
+	}
+
+	_, err := h.exchangeAll(ctx, []*chain.Node{a, b}, query, nopLog())
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("err = %v, want context.Canceled", err)
+	}
+	if a.Marker().Count() != 0 {
+		t.Errorf("a marker count = %d, want 0 on caller cancellation", a.Marker().Count())
+	}
+	if b.Marker().Count() != 0 {
+		t.Errorf("b marker count = %d, want 0", b.Marker().Count())
+	}
+	if bCalls.Load() != 0 {
+		t.Errorf("b was called %d times after context cancellation, want 0", bCalls.Load())
+	}
+}
+
+func TestRequest_AsyncRefreshCoalescesConcurrentRequests(t *testing.T) {
+	const name = "coalesce.example.com."
+
+	h := newInitdHandler()
+	h.md.async = true
+	h.md.ttl = 30 * time.Second
+
+	q := new(dns.Msg)
+	q.SetQuestion(name, dns.TypeA)
+	stale := q.Copy()
+	stale.Answer = []dns.RR{mustNewRR(name + " 300 IN A 10.0.0.1")}
+	key := resolver_util.NewCacheKey(&q.Question[0])
+	h.cache.Store(context.Background(), key, stale, time.Nanosecond)
+	time.Sleep(5 * time.Millisecond)
+
+	started := make(chan struct{}, 1)
+	release := make(chan struct{})
+	var calls atomic.Int32
+
+	h.hop = &mockHop{
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return chain.NewNode("ns1", "udp://8.8.8.8:53")
+		},
+	}
+	h.exchangers["ns1"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			calls.Add(1)
+			select {
+			case started <- struct{}{}:
+			default:
+			}
+			<-release
+			return answerBytes(t, name, "10.0.0.2"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	// Fire 5 concurrent requests while the first refresh is in flight.
+	var wg sync.WaitGroup
+	for range 5 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog()); err != nil {
+				t.Errorf("request: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+
+	select {
+	case <-started:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async refresh did not start")
+	}
+	// Give any erroneously spawned goroutines time to enter exchangeFn.
+	time.Sleep(20 * time.Millisecond)
+	if got := calls.Load(); got != 1 {
+		t.Errorf("in-flight refresh calls = %d, want 1 (coalesced)", got)
+	}
+
+	close(release)
+	// Wait for the fresh answer to land in cache (slot also released).
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		reply, err := h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+		if err != nil {
+			t.Fatalf("post-refresh request: %v", err)
+		}
+		mr := new(dns.Msg)
+		if err := mr.Unpack(reply); err != nil {
+			t.Fatalf("unpack: %v", err)
+		}
+		if len(mr.Answer) == 1 {
+			if a, ok := mr.Answer[0].(*dns.A); ok && a.A.Equal(net.ParseIP("10.0.0.2")) {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fresh answer never landed after coalesced refresh")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func TestRequest_AsyncRefreshViaLaterCandidate(t *testing.T) {
+	const name = "async-failover.example.com."
+	bad := chain.NewNode("bad", "udp://8.8.4.4:53")
+	good := chain.NewNode("good", "udp://8.8.8.8:53")
+
+	h := newInitdHandler()
+	h.md.async = true
+	h.md.ttl = 30 * time.Second
+
+	q := new(dns.Msg)
+	q.SetQuestion(name, dns.TypeA)
+	stale := q.Copy()
+	stale.Answer = []dns.RR{mustNewRR(name + " 300 IN A 10.0.0.1")}
+	key := resolver_util.NewCacheKey(&q.Question[0])
+	h.cache.Store(context.Background(), key, stale, time.Nanosecond)
+	time.Sleep(5 * time.Millisecond)
+
+	var goodCalls atomic.Int32
+	h.hop = &mockHop{
+		nodes:    []*chain.Node{bad, good},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node { return bad },
+	}
+	h.exchangers["bad"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return nil, errors.New("upstream unreachable")
+		},
+		addr: "udp://8.8.4.4:53",
+	}
+	h.exchangers["good"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			goodCalls.Add(1)
+			return answerBytes(t, name, "10.0.0.2"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	reply, err := h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	mr := new(dns.Msg)
+	if err := mr.Unpack(reply); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if len(mr.Answer) != 1 {
+		t.Fatalf("len(Answer) = %d, want 1 (stale)", len(mr.Answer))
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for goodCalls.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("async refresh never reached the good upstream")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if bad.Marker().Count() < 1 {
+		t.Errorf("bad marker count = %d, want >= 1", bad.Marker().Count())
+	}
+	if good.Marker().Count() != 0 {
+		t.Errorf("good marker count = %d, want 0", good.Marker().Count())
+	}
+
+	// Fresh value must now be served from cache.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		reply, err = h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+		if err != nil {
+			t.Fatalf("follow-up request: %v", err)
+		}
+		mr = new(dns.Msg)
+		if err := mr.Unpack(reply); err != nil {
+			t.Fatalf("unpack follow-up: %v", err)
+		}
+		if len(mr.Answer) == 1 {
+			if a, ok := mr.Answer[0].(*dns.A); ok && a.A.Equal(net.ParseIP("10.0.0.2")) {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fresh async-refreshed answer never served")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestExchangeAll_ResetClearsPriorMark(t *testing.T) {
+	good := chain.NewNode("good", "udp://8.8.8.8:53")
+	good.Marker().Mark()
+	good.Marker().Mark()
+	query := new(dns.Msg)
+	query.SetQuestion("reset.example.com.", dns.TypeA)
+
+	h := newInitdHandler()
+	h.exchangers["good"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return answerBytes(t, "reset.example.com.", "10.0.0.1"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+	if _, err := h.exchangeAll(context.Background(), []*chain.Node{good}, query, nopLog()); err != nil {
+		t.Fatalf("exchangeAll: %v", err)
+	}
+	if good.Marker().Count() != 0 {
+		t.Errorf("marker count = %d, want 0 after success", good.Marker().Count())
+	}
+}
+
+func TestRequest_FailoverRecordsWinningUpstreamHost(t *testing.T) {
+	bad := chain.NewNode("bad", "udp://8.8.4.4:53")
+	good := chain.NewNode("good", "udp://8.8.8.8:53")
+
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes: []*chain.Node{bad, good},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return bad
+		},
+	}
+	h.exchangers["bad"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return nil, errors.New("upstream unreachable")
+		},
+		addr: "udp://8.8.4.4:53",
+	}
+	h.exchangers["good"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return answerBytes(t, "record.example.com.", "10.0.0.1"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	ro := newRecObj()
+	if _, err := h.request(context.Background(), packDNSQuery("record.example.com.", dns.TypeA), ro, nopLog()); err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	if ro.Host != "udp://8.8.8.8:53" {
+		t.Errorf("ro.Host = %q, want winning upstream %q", ro.Host, "udp://8.8.8.8:53")
+	}
+	if ro.DNS == nil || ro.DNS.ID == 0 && ro.DNS.Name == "" {
+		t.Error("recorder DNS object not populated")
+	}
+}
+
 func TestHandle_BasicQuery(t *testing.T) {
 	answerRR := mustNewRR("test.example.com. 60 IN A 10.0.0.1")
 	mockEx := &mockExchanger{
@@ -1121,11 +1940,18 @@ type blockingWriteConn struct {
 	readBuf *bytes.Buffer
 }
 
-func (c *blockingWriteConn) Read(b []byte) (int, error)  { return c.readBuf.Read(b) }
-func (c *blockingWriteConn) Write(b []byte) (int, error) { time.Sleep(200 * time.Millisecond); return 0, errors.New("write deadline exceeded") }
-func (c *blockingWriteConn) Close() error                             { return nil }
-func (c *blockingWriteConn) LocalAddr() net.Addr                      { return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53} }
-func (c *blockingWriteConn) RemoteAddr() net.Addr                     { return &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 12345} }
-func (c *blockingWriteConn) SetDeadline(t time.Time) error            { return nil }
-func (c *blockingWriteConn) SetReadDeadline(t time.Time) error        { return nil }
-func (c *blockingWriteConn) SetWriteDeadline(t time.Time) error       { return nil }
+func (c *blockingWriteConn) Read(b []byte) (int, error) { return c.readBuf.Read(b) }
+func (c *blockingWriteConn) Write(b []byte) (int, error) {
+	time.Sleep(200 * time.Millisecond)
+	return 0, errors.New("write deadline exceeded")
+}
+func (c *blockingWriteConn) Close() error { return nil }
+func (c *blockingWriteConn) LocalAddr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("127.0.0.1"), Port: 53}
+}
+func (c *blockingWriteConn) RemoteAddr() net.Addr {
+	return &net.TCPAddr{IP: net.ParseIP("10.0.0.1"), Port: 12345}
+}
+func (c *blockingWriteConn) SetDeadline(t time.Time) error      { return nil }
+func (c *blockingWriteConn) SetReadDeadline(t time.Time) error  { return nil }
+func (c *blockingWriteConn) SetWriteDeadline(t time.Time) error { return nil }
