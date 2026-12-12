@@ -329,22 +329,23 @@ func (h *dnsHandler) request(ctx context.Context, msg []byte, ro *xrecorder.Hand
 		}
 	}
 
-	ex := h.selectExchanger(ctx, strings.Trim(mq.Question[0].Name, "."))
-	if ex == nil {
+	nodes := h.candidates(ctx, strings.Trim(mq.Question[0].Name, "."))
+	if len(nodes) == 0 {
 		return nil, fmt.Errorf("exchange not found for %s", mq.Question[0].Name)
 	}
-	ro.Host = ex.String()
+	if ex := h.exchangers[nodes[0].Name]; ex != nil {
+		ro.Host = ex.String()
+	}
 
 	if mr != nil && h.md.async {
 		reply, err := h.packResponse(mr)
 		if err != nil {
 			return nil, err
 		}
-		h.cache.RefreshTTL(resolver_util.NewCacheKey(&mq.Question[0]))
 
 		log.Debugf("exchange message %d (async): %s", mq.Id, mq.Question[0].String())
 		go func() {
-			if _, err := h.exchange(context.WithoutCancel(ctx), ex, &mq); err != nil {
+			if _, err := h.exchangeAll(context.WithoutCancel(ctx), nodes, &mq, log); err != nil {
 				log.Debugf("async exchange for %s: %v", mq.Question[0].Name, err)
 			}
 		}()
@@ -354,13 +355,82 @@ func (h *dnsHandler) request(ctx context.Context, msg []byte, ro *xrecorder.Hand
 	log.Debugf("exchange message %d: %s", mq.Id, mq.Question[0].String())
 
 	var buf bytes.Buffer
-	mr, err := h.exchange(ictx.ContextWithBuffer(ctx, &buf), ex, &mq)
+	mr, err := h.exchangeAll(ictx.ContextWithBuffer(ctx, &buf), nodes, &mq, log)
 	ro.Route = buf.String()
 	if err != nil {
 		return nil, err
 	}
 
 	return h.packResponse(mr)
+}
+
+// candidates returns the ordered upstream nodes to try for addr: the node
+// selected by the hop first, then the remaining hop nodes in list order,
+// skipping nodes without an exchanger. When the hop is not a NodeList the
+// selected node alone is the candidate set.
+func (h *dnsHandler) candidates(ctx context.Context, addr string) []*chain.Node {
+	if h.hop == nil {
+		return nil
+	}
+	selected := h.hop.Select(ctx, hop.AddrSelectOption(addr))
+
+	var all []*chain.Node
+	if nl, ok := h.hop.(hop.NodeList); ok {
+		all = nl.Nodes()
+	}
+	if len(all) == 0 {
+		if selected == nil {
+			return nil
+		}
+		all = []*chain.Node{selected}
+	}
+
+	var out []*chain.Node
+	seen := make(map[*chain.Node]bool)
+	appendNode := func(n *chain.Node) {
+		if n == nil || seen[n] {
+			return
+		}
+		if _, ok := h.exchangers[n.Name]; !ok {
+			return
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	appendNode(selected)
+	for _, n := range all {
+		appendNode(n)
+	}
+	return out
+}
+
+// exchangeAll tries each node's exchanger in order. A failed upstream is
+// marked so the hop selector skips it on later queries; a successful one
+// is reset. Returns the last error when every candidate fails.
+func (h *dnsHandler) exchangeAll(ctx context.Context, nodes []*chain.Node, mq *dns.Msg, log logger.Logger) (*dns.Msg, error) {
+	var lastErr error
+	for _, node := range nodes {
+		ex := h.exchangers[node.Name]
+		if ex == nil {
+			continue
+		}
+		mr, err := h.exchange(ctx, ex, mq)
+		if err == nil {
+			if node.Marker() != nil {
+				node.Marker().Reset()
+			}
+			return mr, nil
+		}
+		if node.Marker() != nil {
+			node.Marker().Mark()
+		}
+		log.Debugf("exchange via %s failed: %v", node.Name, err)
+		lastErr = err
+	}
+	if lastErr == nil {
+		lastErr = fmt.Errorf("no upstream exchanger available")
+	}
+	return nil, lastErr
 }
 
 func (h *dnsHandler) exchange(ctx context.Context, ex exchanger.Exchanger, mq *dns.Msg) (*dns.Msg, error) {
