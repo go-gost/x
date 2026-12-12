@@ -1134,6 +1134,78 @@ func TestRequest_AsyncRefreshFailureDoesNotRenew(t *testing.T) {
 	}
 }
 
+func TestRequest_AllUpstreamsFailReturnsSERVFAIL(t *testing.T) {
+	a := chain.NewNode("a", "udp://1.1.1.1:53")
+	b := chain.NewNode("b", "udp://2.2.2.2:53")
+
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes: []*chain.Node{a, b},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return a
+		},
+	}
+	for _, n := range []*chain.Node{a, b} {
+		h.exchangers[n.Name] = &mockExchanger{
+			exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+				return nil, errors.New("upstream unreachable")
+			},
+			addr: n.Addr,
+		}
+	}
+
+	reply, err := h.request(context.Background(), packDNSQuery("servfail.example.com.", dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("request: %v (all-upstream failure must return a SERVFAIL reply, not an error)", err)
+	}
+	mr := new(dns.Msg)
+	if err := mr.Unpack(reply); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if mr.Rcode != dns.RcodeServerFailure {
+		t.Errorf("Rcode = %d, want SERVFAIL (%d)", mr.Rcode, dns.RcodeServerFailure)
+	}
+	if len(mr.Question) != 1 || mr.Question[0].Name != "servfail.example.com." {
+		t.Errorf("Question = %v, want servfail.example.com.", mr.Question)
+	}
+	if a.Marker().Count() < 1 || b.Marker().Count() < 1 {
+		t.Errorf("markers a=%d b=%d, want both >= 1", a.Marker().Count(), b.Marker().Count())
+	}
+}
+
+func TestHandle_AllUpstreamsFailWritesSERVFAIL(t *testing.T) {
+	mockEx := &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return nil, errors.New("upstream unreachable")
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return chain.NewNode("ns1", "udp://8.8.8.8:53")
+		},
+	}
+	h.exchangers["ns1"] = mockEx
+
+	conn := newStringConn(packDNSQuery("dead.example.com.", dns.TypeA))
+	if err := h.Handle(context.Background(), conn); err != nil {
+		t.Fatalf("Handle: %v (SERVFAIL must be written, not an error)", err)
+	}
+	written := conn.writeBuf.Bytes()
+	if len(written) == 0 {
+		t.Fatal("expected SERVFAIL response written to conn")
+	}
+	mr := new(dns.Msg)
+	if err := mr.Unpack(written); err != nil {
+		t.Fatalf("unpack response: %v", err)
+	}
+	if mr.Rcode != dns.RcodeServerFailure {
+		t.Errorf("Rcode = %d, want SERVFAIL", mr.Rcode)
+	}
+}
+
 func TestHandle_BasicQuery(t *testing.T) {
 	answerRR := mustNewRR("test.example.com. 60 IN A 10.0.0.1")
 	mockEx := &mockExchanger{

@@ -360,7 +360,12 @@ func (h *dnsHandler) request(ctx context.Context, msg []byte, ro *xrecorder.Hand
 	mr, err := h.exchangeAll(ictx.ContextWithBuffer(ctx, &buf), nodes, &mq, log)
 	ro.Route = buf.String()
 	if err != nil {
-		return nil, err
+		// Every upstream failed: answer SERVFAIL so the client can retry
+		// or fall back instead of seeing a dropped connection.
+		log.Debugf("all upstreams failed for %s: %v", mq.Question[0].Name, err)
+		mr = (&dns.Msg{}).SetReply(&mq)
+		mr.Rcode = dns.RcodeServerFailure
+		return h.packResponse(mr)
 	}
 
 	return h.packResponse(mr)
