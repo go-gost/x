@@ -20,6 +20,7 @@ import (
 	md "github.com/go-gost/core/metadata"
 	"github.com/go-gost/core/observer/stats"
 	"github.com/go-gost/core/recorder"
+	"github.com/go-gost/core/routing"
 	xctx "github.com/go-gost/x/ctx"
 	xhop "github.com/go-gost/x/hop"
 	ictx "github.com/go-gost/x/internal/ctx"
@@ -30,6 +31,7 @@ import (
 	xrecorder "github.com/go-gost/x/recorder"
 	"github.com/go-gost/x/registry"
 	"github.com/go-gost/x/resolver/exchanger"
+	xs "github.com/go-gost/x/selector"
 	"github.com/miekg/dns"
 )
 
@@ -359,11 +361,6 @@ func (h *dnsHandler) request(ctx context.Context, msg []byte, ro *xrecorder.Hand
 					log.Debugf("async exchange for %s: %v", mq.Question[0].Name, err)
 					return // entry stays expired; the next query serves stale and retries in the background again
 				}
-				// exchange() already Stored the fresh reply with a new
-				// timestamp; Touch covers the store-skipped case only.
-				if h.md.ttl < 0 {
-					h.cache.Touch(key)
-				}
 			}()
 		}
 		return reply, nil
@@ -397,10 +394,12 @@ func (h *dnsHandler) request(ctx context.Context, msg []byte, ro *xrecorder.Hand
 // selected by the hop first, then the remaining eligible hop nodes in list
 // order. A nil selection means the hop excluded everything (hop-level
 // bypass or no eligible node), so the candidate set is empty — retrying
-// must not resurrect excluded nodes. Nodes currently marked failed and
-// nodes without an exchanger are also skipped; dedup is by exchanger
-// name because exchangers are keyed by name. When the hop is not a
-// NodeList the selected node alone is the candidate set.
+// must not resurrect excluded nodes. Retry candidates must pass per-node
+// bypass/matcher checks and skip currently-failed nodes (via selector.IsFailed,
+// honoring maxFails and failTimeout) unless the hop already fell back to a
+// failed node as last resort; dedup is by exchanger name because exchangers
+// are keyed by name. When the hop is not a NodeList the selected node alone
+// is the candidate set.
 func (h *dnsHandler) candidates(ctx context.Context, addr string) []*chain.Node {
 	if h.hop == nil {
 		return nil
@@ -418,6 +417,11 @@ func (h *dnsHandler) candidates(ctx context.Context, addr string) []*chain.Node 
 		all = []*chain.Node{selected}
 	}
 
+	// When the hop's selected node is itself currently failed, the hop took its
+	// all-failed last-resort path. Allow other failed nodes as failover
+	// candidates so a recovered upstream can still be reached.
+	allowFailed := xs.IsFailed(selected, 0, 0)
+
 	var out []*chain.Node
 	seen := make(map[string]bool)
 	appendNode := func(n *chain.Node) {
@@ -427,11 +431,13 @@ func (h *dnsHandler) candidates(ctx context.Context, addr string) []*chain.Node 
 		if _, ok := h.exchangers[n.Name]; !ok {
 			return
 		}
-		// Skip currently-failed nodes, except the hop-selected one (the
-		// hop's last-resort path may legitimately return a marked node,
-		// and a retry must be allowed to succeed on it).
-		if n != selected && n.Marker() != nil && n.Marker().Count() > 0 {
-			return
+		if n != selected {
+			if !allowFailed && xs.IsFailed(n, 0, 0) {
+				return
+			}
+			if !nodeEligibleForAddr(ctx, n, addr) {
+				return
+			}
 		}
 		seen[n.Name] = true
 		out = append(out, n)
@@ -441,6 +447,25 @@ func (h *dnsHandler) candidates(ctx context.Context, addr string) []*chain.Node 
 		appendNode(n)
 	}
 	return out
+}
+
+// nodeEligibleForAddr reports whether a non-selected hop node passes its
+// per-node bypass and matcher gates for addr.
+func nodeEligibleForAddr(ctx context.Context, n *chain.Node, addr string) bool {
+	opts := n.Options()
+	if opts == nil {
+		return true
+	}
+	if opts.Bypass != nil && opts.Bypass.Contains(ctx, "", addr) {
+		return false
+	}
+	if opts.Matcher != nil {
+		req := routing.Request{}
+		if !opts.Matcher.Match(&req) {
+			return false
+		}
+	}
+	return true
 }
 
 // exchangeAll tries each node's exchanger in order. A failed upstream is
@@ -457,6 +482,9 @@ func (h *dnsHandler) exchangeAll(ctx context.Context, nodes []*chain.Node, mq *d
 func (h *dnsHandler) exchangeAllNode(ctx context.Context, nodes []*chain.Node, mq *dns.Msg, log logger.Logger) (*dns.Msg, *chain.Node, error) {
 	var lastErr error
 	for _, node := range nodes {
+		if err := ctx.Err(); err != nil {
+			return nil, nil, err
+		}
 		ex := h.exchangers[node.Name]
 		if ex == nil {
 			continue
@@ -467,6 +495,11 @@ func (h *dnsHandler) exchangeAllNode(ctx context.Context, nodes []*chain.Node, m
 				node.Marker().Reset()
 			}
 			return mr, node, nil
+		}
+		// Caller cancellation/deadline is not an upstream fault: stop
+		// retrying without poisoning the remaining nodes' markers.
+		if ctx.Err() != nil {
+			return nil, nil, ctx.Err()
 		}
 		if node.Marker() != nil {
 			node.Marker().Mark()
