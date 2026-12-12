@@ -51,6 +51,31 @@ func TestCacheStatsCountsHitsMissesStores(t *testing.T) {
 	}
 }
 
+func TestCache_TouchExtendsEntry(t *testing.T) {
+	c := NewCache().WithLogger(xlogger.Nop())
+	q := dns.Question{Name: "touch.example.com.", Qclass: dns.ClassINET, Qtype: dns.TypeA}
+	key := NewCacheKey(&q)
+	msg := &dns.Msg{}
+	msg.Answer = append(msg.Answer, &dns.A{
+		Hdr: dns.RR_Header{Ttl: 60},
+		A:   net.ParseIP("127.0.0.1"),
+	})
+	c.Store(context.Background(), key, msg, time.Minute)
+
+	// Expire the entry artificially, then touch: Load must report fresh.
+	c.entries[key] = &cacheItem{msg: msg.Copy(), ts: time.Now().Add(-2 * time.Minute), ttl: time.Minute}
+	if _, ttl := c.Load(context.Background(), key); ttl > 0 {
+		t.Fatalf("pre-touch ttl = %v, want <= 0", ttl)
+	}
+	c.Touch(key)
+	if _, ttl := c.Load(context.Background(), key); ttl <= 0 {
+		t.Errorf("post-touch ttl = %v, want > 0", ttl)
+	}
+
+	// Touching an unknown key is a no-op, not a panic or a new entry.
+	c.Touch(NewCacheKey(&dns.Question{Name: "missing.example.com.", Qclass: dns.ClassINET, Qtype: dns.TypeA}))
+}
+
 func TestCacheStatsConcurrent(t *testing.T) {
 	c := NewCache().WithLogger(xlogger.Nop())
 	q := dns.Question{Name: "example.com.", Qclass: dns.ClassINET, Qtype: dns.TypeA}

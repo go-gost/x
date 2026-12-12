@@ -347,7 +347,9 @@ func (h *dnsHandler) request(ctx context.Context, msg []byte, ro *xrecorder.Hand
 		go func() {
 			if _, err := h.exchangeAll(context.WithoutCancel(ctx), nodes, &mq, log); err != nil {
 				log.Debugf("async exchange for %s: %v", mq.Question[0].Name, err)
+				return // entry stays expired; the next query retries synchronously
 			}
+			h.cache.Touch(resolver_util.NewCacheKey(&mq.Question[0]))
 		}()
 		return reply, nil
 	}

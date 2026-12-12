@@ -1012,6 +1012,128 @@ func TestRequest_SyncFailoverToNextUpstream(t *testing.T) {
 	}
 }
 
+func TestRequest_AsyncRefreshFailureDoesNotRenew(t *testing.T) {
+	const name = "async-norenew.example.com."
+
+	h := newInitdHandler()
+	h.md.async = true
+	h.md.ttl = 30 * time.Second
+
+	q := new(dns.Msg)
+	q.SetQuestion(name, dns.TypeA)
+	respMsg := q.Copy()
+	respMsg.Answer = []dns.RR{mustNewRR(name + " 300 IN A 10.0.0.1")}
+	key := resolver_util.NewCacheKey(&q.Question[0])
+	h.cache.Store(context.Background(), key, respMsg, time.Nanosecond)
+	time.Sleep(5 * time.Millisecond) // entry expired
+
+	done := make(chan struct{}, 16)
+	var mu sync.Mutex
+	fail := true
+	calls := 0
+	mockEx := &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			mu.Lock()
+			f := fail
+			calls++
+			mu.Unlock()
+			if f {
+				select {
+				case done <- struct{}{}:
+				default:
+				}
+				return nil, errors.New("upstream unreachable")
+			}
+			select {
+			case done <- struct{}{}:
+			default:
+			}
+			return answerBytes(t, name, "10.0.0.2"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	h.hop = &mockHop{
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return chain.NewNode("ns1", "udp://8.8.8.8:53")
+		},
+	}
+	h.exchangers["ns1"] = mockEx
+
+	// First request: stale served immediately, background refresh fails.
+	reply, err := h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	mr := new(dns.Msg)
+	if err := mr.Unpack(reply); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if len(mr.Answer) != 1 {
+		t.Fatalf("len(Answer) = %d, want 1 (stale)", len(mr.Answer))
+	}
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("async exchange did not run within timeout")
+	}
+	// Give the goroutine a moment to finish its error path.
+	time.Sleep(20 * time.Millisecond)
+
+	// Upstream recovers with a NEW answer. The entry stayed expired, so
+	// the next request must trigger another background exchange that
+	// succeeds and stores 10.0.0.2; the request after that returns the
+	// fresh cached value. If the failed refresh had renewed the entry,
+	// the second request would take the fresh-cache path, no exchange
+	// would run, and 10.0.0.2 would never appear.
+	mu.Lock()
+	fail = false
+	mu.Unlock()
+
+	reply, err = h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("second request: %v", err)
+	}
+	// Second request may still return the stale answer immediately
+	// (async semantics); what matters is that a background exchange ran.
+	// Poll the call counter: the exchanger is invoked by the background
+	// goroutine, possibly after this request returned.
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		mu.Lock()
+		c := calls
+		mu.Unlock()
+		if c >= 2 {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("no background exchange after failed refresh (calls=%d): entry was renewed despite failure", c)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	time.Sleep(20 * time.Millisecond) // let Store land
+
+	reply, err = h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("third request: %v", err)
+	}
+	mr = new(dns.Msg)
+	if err := mr.Unpack(reply); err != nil {
+		t.Fatalf("unpack third: %v", err)
+	}
+	if len(mr.Answer) != 1 {
+		t.Fatalf("len(Answer) = %d, want 1", len(mr.Answer))
+	}
+	a, ok := mr.Answer[0].(*dns.A)
+	if !ok {
+		t.Fatal("expected A record")
+	}
+	if !a.A.Equal(net.ParseIP("10.0.0.2")) {
+		t.Errorf("third answer IP = %v, want 10.0.0.2 (entry must not have been renewed by the failed refresh)", a.A)
+	}
+}
+
 func TestHandle_BasicQuery(t *testing.T) {
 	answerRR := mustNewRR("test.example.com. 60 IN A 10.0.0.1")
 	mockEx := &mockExchanger{
