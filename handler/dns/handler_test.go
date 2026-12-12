@@ -8,6 +8,7 @@ import (
 	"net"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -465,48 +466,52 @@ func TestCheckRateLimit_NoLimiterForKey(t *testing.T) {
 }
 
 // ---------------------------------------------------------------------------
-// Tests: selectExchanger
+// Tests: candidates (selection edge cases)
 // ---------------------------------------------------------------------------
 
-func TestSelectExchanger_NilHop(t *testing.T) {
+func TestCandidates_NilHop(t *testing.T) {
 	h := newInitdHandler()
 	h.hop = nil
-	if ex := h.selectExchanger(context.Background(), "example.com"); ex != nil {
-		t.Error("expected nil for nil hop")
+	if got := h.candidates(context.Background(), "example.com"); len(got) != 0 {
+		t.Errorf("candidates = %v, want empty for nil hop", got)
 	}
 }
 
-func TestSelectExchanger_NoNode(t *testing.T) {
+func TestCandidates_NoNodeSelected(t *testing.T) {
 	h := newInitdHandler()
 	h.hop = &mockHop{}
-	if ex := h.selectExchanger(context.Background(), "example.com"); ex != nil {
-		t.Error("expected nil when hop returns no node")
+	if got := h.candidates(context.Background(), "example.com"); len(got) != 0 {
+		t.Errorf("candidates = %v, want empty when hop selects nothing", got)
 	}
 }
 
-func TestSelectExchanger_FoundNode(t *testing.T) {
-	mockEx := &mockExchanger{addr: "udp://8.8.8.8:53"}
-	h := newInitdHandler()
-	h.hop = &mockHop{
-		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
-			return chain.NewNode("ns1", "udp://8.8.8.8:53")
-		},
-	}
-	h.exchangers["ns1"] = mockEx
-	if ex := h.selectExchanger(context.Background(), "example.com"); ex != mockEx {
-		t.Error("expected mock exchanger")
-	}
-}
-
-func TestSelectExchanger_NodeNotInExchangers(t *testing.T) {
+func TestCandidates_SelectedWithoutExchangerExcluded(t *testing.T) {
 	h := newInitdHandler()
 	h.hop = &mockHop{
 		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
 			return chain.NewNode("unknown", "udp://8.8.8.8:53")
 		},
 	}
-	if ex := h.selectExchanger(context.Background(), "example.com"); ex != nil {
-		t.Error("expected nil for unknown node")
+	if got := h.candidates(context.Background(), "example.com"); len(got) != 0 {
+		t.Errorf("candidates = %v, want empty for selected node without exchanger", got)
+	}
+}
+
+func TestCandidates_DedupByName(t *testing.T) {
+	// Two distinct node objects sharing a name (hop-group copies) must
+	// yield one candidate: exchangers are keyed by name.
+	a1 := chain.NewNode("a", "udp://1.1.1.1:53")
+	a2 := chain.NewNode("a", "udp://1.1.1.1:53")
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes: []*chain.Node{a1, a2},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return a1
+		},
+	}
+	h.exchangers["a"] = &mockExchanger{addr: a1.Addr}
+	if got := h.candidates(context.Background(), "example.com"); len(got) != 1 {
+		t.Errorf("candidates = %v, want exactly one (dedup by name)", got)
 	}
 }
 
@@ -848,6 +853,10 @@ func TestRequest_ExchangeSuccess(t *testing.T) {
 // Tests: Handle (integration)
 // ---------------------------------------------------------------------------
 
+// answerBytes packs a minimal A-record reply. It must stay goroutine-safe:
+// mock exchangers invoke it from background refresh goroutines, where
+// t.Fatalf (FailNow) is invalid — a pack failure panics via mustNewRR
+// instead, which still fails the test loudly.
 func answerBytes(t *testing.T, name, ip string) []byte {
 	t.Helper()
 	q := new(dns.Msg)
@@ -856,7 +865,7 @@ func answerBytes(t *testing.T, name, ip string) []byte {
 	resp.Answer = []dns.RR{mustNewRR(name + " 60 IN A " + ip)}
 	b, err := resp.Pack()
 	if err != nil {
-		t.Fatalf("pack answer: %v", err)
+		panic(err)
 	}
 	return b
 }
@@ -1203,6 +1212,269 @@ func TestHandle_AllUpstreamsFailWritesSERVFAIL(t *testing.T) {
 	}
 	if mr.Rcode != dns.RcodeServerFailure {
 		t.Errorf("Rcode = %d, want SERVFAIL", mr.Rcode)
+	}
+}
+
+func TestExchangeAll_ServfailReplyFailsOver(t *testing.T) {
+	bad := chain.NewNode("bad", "udp://8.8.4.4:53")
+	good := chain.NewNode("good", "udp://8.8.8.8:53")
+	query := new(dns.Msg)
+	query.SetQuestion("servfailover.example.com.", dns.TypeA)
+
+	h := newInitdHandler()
+	h.exchangers["bad"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			m := new(dns.Msg)
+			m.SetReply(query)
+			m.Rcode = dns.RcodeServerFailure
+			return m.Pack()
+		},
+		addr: "udp://8.8.4.4:53",
+	}
+	h.exchangers["good"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return answerBytes(t, "servfailover.example.com.", "10.0.0.1"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	mr, err := h.exchangeAll(context.Background(), []*chain.Node{bad, good}, query, nopLog())
+	if err != nil {
+		t.Fatalf("exchangeAll: %v", err)
+	}
+	if len(mr.Answer) != 1 {
+		t.Fatalf("len(Answer) = %d, want 1 (failover past SERVFAIL upstream)", len(mr.Answer))
+	}
+	if bad.Marker().Count() < 1 {
+		t.Errorf("bad marker count = %d, want >= 1 (SERVFAIL upstream must be marked)", bad.Marker().Count())
+	}
+	// The SERVFAIL reply must not have poisoned the cache: a fresh load
+	// must not return an empty-answer SERVFAIL entry for this name.
+	q := new(dns.Msg)
+	q.SetQuestion("servfailover.example.com.", dns.TypeA)
+	if cached, _ := h.cache.Load(context.Background(), resolver_util.NewCacheKey(&q.Question[0])); cached != nil && len(cached.Answer) == 0 {
+		t.Error("SERVFAIL upstream reply was cached (empty answer)")
+	}
+}
+
+func TestExchangeAll_NXDOMAINIsSuccess(t *testing.T) {
+	only := chain.NewNode("only", "udp://8.8.8.8:53")
+	query := new(dns.Msg)
+	query.SetQuestion("nx.example.com.", dns.TypeA)
+
+	h := newInitdHandler()
+	h.exchangers["only"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			m := new(dns.Msg)
+			m.SetReply(query)
+			m.Rcode = dns.RcodeNameError
+			return m.Pack()
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	mr, err := h.exchangeAll(context.Background(), []*chain.Node{only}, query, nopLog())
+	if err != nil {
+		t.Fatalf("exchangeAll: %v (NXDOMAIN is a legitimate success)", err)
+	}
+	if mr.Rcode != dns.RcodeNameError {
+		t.Errorf("Rcode = %d, want NXDOMAIN", mr.Rcode)
+	}
+	if only.Marker().Count() != 0 {
+		t.Errorf("marker count = %d, want 0 (NXDOMAIN must not mark)", only.Marker().Count())
+	}
+}
+
+func TestCandidates_RespectsHopExclusions(t *testing.T) {
+	// Hop-level bypass excludes the whole hop: Select returns nil and the
+	// candidate list must not resurrect bypassed nodes.
+	bypassed := &mockHop{
+		nodes: []*chain.Node{
+			chain.NewNode("a", "udp://1.1.1.1:53"),
+			chain.NewNode("b", "udp://2.2.2.2:53"),
+		},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node { return nil },
+	}
+	h := newInitdHandler()
+	h.hop = bypassed
+	for _, n := range bypassed.nodes {
+		h.exchangers[n.Name] = &mockExchanger{addr: n.Addr}
+	}
+	if got := h.candidates(context.Background(), "x.example.com"); len(got) != 0 {
+		t.Errorf("hop-bypassed candidates = %v, want empty", got)
+	}
+
+	// Node-level bypass: Select returns the allowed node only; the
+	// bypassed node must not appear as a retry.
+	allowed := chain.NewNode("ok", "udp://1.1.1.1:53")
+	denied := chain.NewNode("no", "udp://2.2.2.2:53")
+	h.hop = &mockHop{
+		nodes: []*chain.Node{denied, allowed},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			denied.Marker().Mark() // simulate Select having excluded/marker state below
+			return allowed
+		},
+	}
+	h.exchangers["ok"] = &mockExchanger{addr: allowed.Addr}
+	h.exchangers["no"] = &mockExchanger{addr: denied.Addr}
+	// Mark denied as failed; candidates must exclude failed nodes even
+	// when they appear first in Nodes().
+	for _, n := range h.hop.(hop.NodeList).Nodes() {
+		if n.Name == "no" {
+			n.Marker().Mark()
+		}
+	}
+	got := h.candidates(context.Background(), "x.example.com")
+	for _, n := range got {
+		if n.Name == "no" {
+			t.Errorf("failed/bypassed node %q in candidates %v", n.Name, got)
+		}
+	}
+	if len(got) == 0 || got[0].Name != "ok" {
+		t.Errorf("candidates = %v, want [ok ...]", got)
+	}
+}
+
+func TestRequest_AsyncRefreshViaLaterCandidate(t *testing.T) {
+	const name = "async-failover.example.com."
+	bad := chain.NewNode("bad", "udp://8.8.4.4:53")
+	good := chain.NewNode("good", "udp://8.8.8.8:53")
+
+	h := newInitdHandler()
+	h.md.async = true
+	h.md.ttl = 30 * time.Second
+
+	q := new(dns.Msg)
+	q.SetQuestion(name, dns.TypeA)
+	stale := q.Copy()
+	stale.Answer = []dns.RR{mustNewRR(name + " 300 IN A 10.0.0.1")}
+	key := resolver_util.NewCacheKey(&q.Question[0])
+	h.cache.Store(context.Background(), key, stale, time.Nanosecond)
+	time.Sleep(5 * time.Millisecond)
+
+	var goodCalls atomic.Int32
+	h.hop = &mockHop{
+		nodes:    []*chain.Node{bad, good},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node { return bad },
+	}
+	h.exchangers["bad"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return nil, errors.New("upstream unreachable")
+		},
+		addr: "udp://8.8.4.4:53",
+	}
+	h.exchangers["good"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			goodCalls.Add(1)
+			return answerBytes(t, name, "10.0.0.2"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	reply, err := h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+	if err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	mr := new(dns.Msg)
+	if err := mr.Unpack(reply); err != nil {
+		t.Fatalf("unpack: %v", err)
+	}
+	if len(mr.Answer) != 1 {
+		t.Fatalf("len(Answer) = %d, want 1 (stale)", len(mr.Answer))
+	}
+
+	deadline := time.Now().Add(2 * time.Second)
+	for goodCalls.Load() == 0 {
+		if time.Now().After(deadline) {
+			t.Fatal("async refresh never reached the good upstream")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if bad.Marker().Count() < 1 {
+		t.Errorf("bad marker count = %d, want >= 1", bad.Marker().Count())
+	}
+	if good.Marker().Count() != 0 {
+		t.Errorf("good marker count = %d, want 0", good.Marker().Count())
+	}
+
+	// Fresh value must now be served from cache.
+	deadline = time.Now().Add(2 * time.Second)
+	for {
+		reply, err = h.request(context.Background(), packDNSQuery(name, dns.TypeA), newRecObj(), nopLog())
+		if err != nil {
+			t.Fatalf("follow-up request: %v", err)
+		}
+		mr = new(dns.Msg)
+		if err := mr.Unpack(reply); err != nil {
+			t.Fatalf("unpack follow-up: %v", err)
+		}
+		if len(mr.Answer) == 1 {
+			if a, ok := mr.Answer[0].(*dns.A); ok && a.A.Equal(net.ParseIP("10.0.0.2")) {
+				break
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("fresh async-refreshed answer never served")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+func TestExchangeAll_ResetClearsPriorMark(t *testing.T) {
+	good := chain.NewNode("good", "udp://8.8.8.8:53")
+	good.Marker().Mark()
+	good.Marker().Mark()
+	query := new(dns.Msg)
+	query.SetQuestion("reset.example.com.", dns.TypeA)
+
+	h := newInitdHandler()
+	h.exchangers["good"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return answerBytes(t, "reset.example.com.", "10.0.0.1"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+	if _, err := h.exchangeAll(context.Background(), []*chain.Node{good}, query, nopLog()); err != nil {
+		t.Fatalf("exchangeAll: %v", err)
+	}
+	if good.Marker().Count() != 0 {
+		t.Errorf("marker count = %d, want 0 after success", good.Marker().Count())
+	}
+}
+
+func TestRequest_FailoverRecordsWinningUpstreamHost(t *testing.T) {
+	bad := chain.NewNode("bad", "udp://8.8.4.4:53")
+	good := chain.NewNode("good", "udp://8.8.8.8:53")
+
+	h := newInitdHandler()
+	h.hop = &mockHop{
+		nodes: []*chain.Node{bad, good},
+		selectFn: func(ctx context.Context, opts ...hop.SelectOption) *chain.Node {
+			return bad
+		},
+	}
+	h.exchangers["bad"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return nil, errors.New("upstream unreachable")
+		},
+		addr: "udp://8.8.4.4:53",
+	}
+	h.exchangers["good"] = &mockExchanger{
+		exchangeFn: func(ctx context.Context, msg []byte) ([]byte, error) {
+			return answerBytes(t, "record.example.com.", "10.0.0.1"), nil
+		},
+		addr: "udp://8.8.8.8:53",
+	}
+
+	ro := newRecObj()
+	if _, err := h.request(context.Background(), packDNSQuery("record.example.com.", dns.TypeA), ro, nopLog()); err != nil {
+		t.Fatalf("request: %v", err)
+	}
+	if ro.Host != "udp://8.8.8.8:53" {
+		t.Errorf("ro.Host = %q, want winning upstream %q", ro.Host, "udp://8.8.8.8:53")
+	}
+	if ro.DNS == nil || ro.DNS.ID == 0 && ro.DNS.Name == "" {
+		t.Error("recorder DNS object not populated")
 	}
 }
 

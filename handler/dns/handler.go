@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/go-gost/core/bypass"
@@ -47,6 +48,12 @@ type dnsHandler struct {
 	md         metadata
 	options    handler.Options
 	recorder   recorder.RecorderObject
+
+	// refreshing coalesces concurrent async refreshes per cache key:
+	// while one background exchange for a key is in flight, further
+	// queries for the same expired entry serve stale without spawning.
+	refreshMu  sync.Mutex
+	refreshing map[resolver_util.CacheKey]struct{}
 }
 
 // NewHandler creates a DNS handler that resolves DNS queries using configured
@@ -333,32 +340,47 @@ func (h *dnsHandler) request(ctx context.Context, msg []byte, ro *xrecorder.Hand
 	if len(nodes) == 0 {
 		return nil, fmt.Errorf("exchange not found for %s", mq.Question[0].Name)
 	}
-	if ex := h.exchangers[nodes[0].Name]; ex != nil {
-		ro.Host = ex.String()
-	}
 
 	if mr != nil && h.md.async {
 		reply, err := h.packResponse(mr)
 		if err != nil {
 			return nil, err
 		}
+		if ex := h.exchangers[nodes[0].Name]; ex != nil {
+			ro.Host = ex.String()
+		}
 
 		log.Debugf("exchange message %d (async): %s", mq.Id, mq.Question[0].String())
-		go func() {
-			if _, err := h.exchangeAll(context.WithoutCancel(ctx), nodes, &mq, log); err != nil {
-				log.Debugf("async exchange for %s: %v", mq.Question[0].Name, err)
-				return // entry stays expired; the next query retries synchronously
-			}
-			h.cache.Touch(resolver_util.NewCacheKey(&mq.Question[0]))
-		}()
+		key := resolver_util.NewCacheKey(&mq.Question[0])
+		if h.tryStartRefresh(key) {
+			go func() {
+				defer h.finishRefresh(key)
+				if _, err := h.exchangeAll(context.WithoutCancel(ctx), nodes, &mq, log); err != nil {
+					log.Debugf("async exchange for %s: %v", mq.Question[0].Name, err)
+					return // entry stays expired; the next query serves stale and retries in the background again
+				}
+				// exchange() already Stored the fresh reply with a new
+				// timestamp; Touch covers the store-skipped case only.
+				if h.md.ttl < 0 {
+					h.cache.Touch(key)
+				}
+			}()
+		}
 		return reply, nil
 	}
 
 	log.Debugf("exchange message %d: %s", mq.Id, mq.Question[0].String())
 
 	var buf bytes.Buffer
-	mr, err := h.exchangeAll(ictx.ContextWithBuffer(ctx, &buf), nodes, &mq, log)
+	mr, won, err := h.exchangeAllNode(ictx.ContextWithBuffer(ctx, &buf), nodes, &mq, log)
 	ro.Route = buf.String()
+	if won != nil {
+		if ex := h.exchangers[won.Name]; ex != nil {
+			ro.Host = ex.String()
+		}
+	} else if ex := h.exchangers[nodes[0].Name]; ex != nil {
+		ro.Host = ex.String()
+	}
 	if err != nil {
 		// Every upstream failed: answer SERVFAIL so the client can retry
 		// or fall back instead of seeing a dropped connection.
@@ -372,36 +394,46 @@ func (h *dnsHandler) request(ctx context.Context, msg []byte, ro *xrecorder.Hand
 }
 
 // candidates returns the ordered upstream nodes to try for addr: the node
-// selected by the hop first, then the remaining hop nodes in list order,
-// skipping nodes without an exchanger. When the hop is not a NodeList the
-// selected node alone is the candidate set.
+// selected by the hop first, then the remaining eligible hop nodes in list
+// order. A nil selection means the hop excluded everything (hop-level
+// bypass or no eligible node), so the candidate set is empty — retrying
+// must not resurrect excluded nodes. Nodes currently marked failed and
+// nodes without an exchanger are also skipped; dedup is by exchanger
+// name because exchangers are keyed by name. When the hop is not a
+// NodeList the selected node alone is the candidate set.
 func (h *dnsHandler) candidates(ctx context.Context, addr string) []*chain.Node {
 	if h.hop == nil {
 		return nil
 	}
 	selected := h.hop.Select(ctx, hop.AddrSelectOption(addr))
+	if selected == nil {
+		return nil
+	}
 
 	var all []*chain.Node
 	if nl, ok := h.hop.(hop.NodeList); ok {
 		all = nl.Nodes()
 	}
 	if len(all) == 0 {
-		if selected == nil {
-			return nil
-		}
 		all = []*chain.Node{selected}
 	}
 
 	var out []*chain.Node
-	seen := make(map[*chain.Node]bool)
+	seen := make(map[string]bool)
 	appendNode := func(n *chain.Node) {
-		if n == nil || seen[n] {
+		if n == nil || seen[n.Name] {
 			return
 		}
 		if _, ok := h.exchangers[n.Name]; !ok {
 			return
 		}
-		seen[n] = true
+		// Skip currently-failed nodes, except the hop-selected one (the
+		// hop's last-resort path may legitimately return a marked node,
+		// and a retry must be allowed to succeed on it).
+		if n != selected && n.Marker() != nil && n.Marker().Count() > 0 {
+			return
+		}
+		seen[n.Name] = true
 		out = append(out, n)
 	}
 	appendNode(selected)
@@ -415,6 +447,14 @@ func (h *dnsHandler) candidates(ctx context.Context, addr string) []*chain.Node 
 // marked so the hop selector skips it on later queries; a successful one
 // is reset. Returns the last error when every candidate fails.
 func (h *dnsHandler) exchangeAll(ctx context.Context, nodes []*chain.Node, mq *dns.Msg, log logger.Logger) (*dns.Msg, error) {
+	mr, _, err := h.exchangeAllNode(ctx, nodes, mq, log)
+	return mr, err
+}
+
+// exchangeAllNode is exchangeAll plus the succeeding node (nil on total
+// failure), so callers can attribute the answer to the upstream that
+// actually produced it.
+func (h *dnsHandler) exchangeAllNode(ctx context.Context, nodes []*chain.Node, mq *dns.Msg, log logger.Logger) (*dns.Msg, *chain.Node, error) {
 	var lastErr error
 	for _, node := range nodes {
 		ex := h.exchangers[node.Name]
@@ -426,7 +466,7 @@ func (h *dnsHandler) exchangeAll(ctx context.Context, nodes []*chain.Node, mq *d
 			if node.Marker() != nil {
 				node.Marker().Reset()
 			}
-			return mr, nil
+			return mr, node, nil
 		}
 		if node.Marker() != nil {
 			node.Marker().Mark()
@@ -437,7 +477,7 @@ func (h *dnsHandler) exchangeAll(ctx context.Context, nodes []*chain.Node, mq *d
 	if lastErr == nil {
 		lastErr = fmt.Errorf("no upstream exchanger available")
 	}
-	return nil, lastErr
+	return nil, nil, lastErr
 }
 
 func (h *dnsHandler) exchange(ctx context.Context, ex exchanger.Exchanger, mq *dns.Msg) (*dns.Msg, error) {
@@ -457,6 +497,12 @@ func (h *dnsHandler) exchange(ctx context.Context, ex exchanger.Exchanger, mq *d
 	mr := &dns.Msg{}
 	if err = mr.Unpack(reply); err != nil {
 		return nil, err
+	}
+	// An upstream that answers SERVFAIL/REFUSED is sick, not successful:
+	// fail over to the next candidate instead of serving (and caching)
+	// its empty error reply. NXDOMAIN remains a legitimate success.
+	if mr.Rcode == dns.RcodeServerFailure || mr.Rcode == dns.RcodeRefused {
+		return nil, fmt.Errorf("upstream returned %s", dns.RcodeToString[mr.Rcode])
 	}
 	if len(mq.Question) == 1 {
 		key := resolver_util.NewCacheKey(&mq.Question[0])
@@ -502,14 +548,23 @@ func (h *dnsHandler) lookupHosts(ctx context.Context, r *dns.Msg, log logger.Log
 	return
 }
 
-func (h *dnsHandler) selectExchanger(ctx context.Context, addr string) exchanger.Exchanger {
-	if h.hop == nil {
-		return nil
+// tryStartRefresh reports whether the caller won the right to refresh
+// key in the background; finishRefresh releases the slot.
+func (h *dnsHandler) tryStartRefresh(key resolver_util.CacheKey) bool {
+	h.refreshMu.Lock()
+	defer h.refreshMu.Unlock()
+	if h.refreshing == nil {
+		h.refreshing = make(map[resolver_util.CacheKey]struct{})
 	}
-	node := h.hop.Select(ctx, hop.AddrSelectOption(addr))
-	if node == nil {
-		return nil
+	if _, ok := h.refreshing[key]; ok {
+		return false
 	}
+	h.refreshing[key] = struct{}{}
+	return true
+}
 
-	return h.exchangers[node.Name]
+func (h *dnsHandler) finishRefresh(key resolver_util.CacheKey) {
+	h.refreshMu.Lock()
+	defer h.refreshMu.Unlock()
+	delete(h.refreshing, key)
 }
