@@ -1,7 +1,9 @@
 package admission
 
 import (
+	"context"
 	"crypto/tls"
+	"fmt"
 	"strings"
 
 	"github.com/go-gost/core/admission"
@@ -18,10 +20,41 @@ import (
 // ParseAdmission converts an AdmissionConfig into an admission.Admission. It
 // resolves plugin backends (HTTP or gRPC) when cfg.Plugin is set, or
 // constructs an in-process admission controller with optional file, Redis, and
-// HTTP hot-reload support.
+// HTTP hot-reload support. Invalid checks deny access. Use
+// ParseAdmissionWithError to reject invalid configuration before a reload.
 func ParseAdmission(cfg *config.AdmissionConfig) admission.Admission {
+	a, err := ParseAdmissionWithError(cfg)
+	if err != nil {
+		if log := logger.Default(); log != nil {
+			log.Errorf("admission %s: %v", cfg.Name, err)
+		}
+		return denyAll{}
+	}
+	return a
+}
+
+type denyAll struct{}
+
+func (denyAll) Admit(context.Context, string, string, ...admission.Option) bool { return false }
+
+// ParseAdmissionWithError resolves named checks only from the local registry.
+func ParseAdmissionWithError(cfg *config.AdmissionConfig) (admission.Admission, error) {
 	if cfg == nil {
-		return nil
+		return nil, nil
+	}
+
+	var check xadmission.Check
+	if cfg.Check != "" {
+		if cfg.Plugin != nil {
+			return nil, fmt.Errorf("admission check and plugin are mutually exclusive")
+		}
+		if cfg.Reload <= 0 {
+			return nil, fmt.Errorf("admission check requires a positive reload period")
+		}
+		check = registry.AdmissionCheckRegistry().Get(cfg.Check)
+		if check == nil {
+			return nil, fmt.Errorf("unknown admission check %q", cfg.Check)
+		}
 	}
 
 	if cfg.Plugin != nil {
@@ -42,17 +75,18 @@ func ParseAdmission(cfg *config.AdmissionConfig) admission.Admission {
 				plugin.TokenOption(cfg.Plugin.Token),
 				plugin.TLSConfigOption(tlsCfg),
 				plugin.TimeoutOption(cfg.Plugin.Timeout),
-			)
+			), nil
 		default:
 			return admission_plugin.NewGRPCPlugin(
 				cfg.Name, cfg.Plugin.Addr,
 				plugin.TokenOption(cfg.Plugin.Token),
 				plugin.TLSConfigOption(tlsCfg),
-			)
+			), nil
 		}
 	}
 
 	opts := []xadmission.Option{
+		xadmission.CheckOption(check),
 		xadmission.MatchersOption(cfg.Matchers),
 		xadmission.WhitelistOption(cfg.Reverse || cfg.Whitelist),
 		xadmission.ReloadPeriodOption(cfg.Reload),
@@ -80,7 +114,7 @@ func ParseAdmission(cfg *config.AdmissionConfig) admission.Admission {
 		)))
 	}
 
-	return xadmission.NewAdmission(opts...)
+	return xadmission.NewAdmission(opts...), nil
 }
 
 // List resolves one or more admission controller names from the registry. It
