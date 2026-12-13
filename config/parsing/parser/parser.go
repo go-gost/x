@@ -24,6 +24,10 @@ import (
 
 var (
 	defaultParser = &parser{}
+
+	// findConfigFile locates an auto-discovered config file; replaced in
+	// tests so they do not depend on files under /etc/gost or $HOME.
+	findConfigFile = config.FindConfigFile
 )
 
 // Init stores the parsed CLI arguments so that subsequent calls to Parse can
@@ -103,7 +107,14 @@ func (p *parser) Parse() (*config.Config, error) {
 
 	if len(cfg.Services) == 0 && p.args.ApiAddr == "" && cfg.API == nil &&
 		len(p.args.CfgFiles) == 0 {
-		if err := cfg.Load(); err != nil {
+		// With expansion on, an auto-discovered gost.<ext> gets the same
+		// expansion and template protection as an explicit -C file. When
+		// none is found, fall through to Load so the error is unchanged.
+		if file, ok := findConfigFile(); ok && p.args.ExpandEnv {
+			if err := readExpandedFile(file, cfg); err != nil {
+				return nil, err
+			}
+		} else if err := cfg.Load(); err != nil {
 			return nil, err
 		}
 	}
@@ -297,17 +308,7 @@ func readConfig(cfgFile string, expandEnv bool) (*config.Config, error) {
 			return nil, err
 		}
 	} else if expandEnv { // file, expanded
-		// Read and expand here rather than via cfg.ReadFile so the path is
-		// not recorded as config.ConfigFile(), and mark it as a template so
-		// POST /config does not overwrite it through its gost.yaml/gost.json
-		// fallback either.
-		data, err := os.ReadFile(cfgFile)
-		if err != nil {
-			return nil, err
-		}
-		config.MarkTemplateFile(cfgFile)
-		format := strings.TrimPrefix(filepath.Ext(cfgFile), ".") // force format from extension, as ReadFile does
-		if err := cfg.Read(strings.NewReader(expandEnvRefs(string(data))), format); err != nil {
+		if err := readExpandedFile(cfgFile, cfg); err != nil {
 			return nil, err
 		}
 	} else {
@@ -317,6 +318,22 @@ func readConfig(cfgFile string, expandEnv bool) (*config.Config, error) {
 	}
 
 	return cfg, nil
+}
+
+// readExpandedFile reads file, expands ${NAME} references in it and decodes
+// the result into cfg, with the format taken from the file extension.
+//
+// It reads the file itself rather than via cfg.ReadFile so the path is not
+// recorded as config.ConfigFile(), and marks it as a template so POST /config
+// does not overwrite it through its gost.yaml/gost.json fallback either.
+func readExpandedFile(file string, cfg *config.Config) error {
+	data, err := os.ReadFile(file)
+	if err != nil {
+		return err
+	}
+	config.MarkTemplateFile(file)
+	format := strings.TrimPrefix(filepath.Ext(file), ".") // force format from extension, as ReadFile does
+	return cfg.Read(strings.NewReader(expandEnvRefs(string(data))), format)
 }
 
 // envRef matches ${NAME} and its escaped form $${NAME}.

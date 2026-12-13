@@ -759,3 +759,29 @@ func TestParse_FileAndURL(t *testing.T) {
 		t.Fatal("Log.Level not set from URL config")
 	}
 }
+
+// TestParse_ExpandEnvAutoDiscovered checks that a gost.yaml found through
+// auto-discovery (no -C) is expanded and marked as a template.
+func TestParse_ExpandEnvAutoDiscovered(t *testing.T) {
+	t.Setenv("GOST_TEST_AUTO_ADDR", "127.0.0.1:18082")
+
+	file := filepath.Join(t.TempDir(), "gost.yaml")
+	if err := os.WriteFile(file, []byte("services:\n- name: service-0\n  addr: ${GOST_TEST_AUTO_ADDR}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orig := findConfigFile
+	findConfigFile = func() (string, bool) { return file, true }
+	t.Cleanup(func() { findConfigFile = orig })
+
+	Init(Args{ExpandEnv: true})
+	cfg, err := Parse()
+	if err != nil {
+		t.Fatalf("Parse(): %v", err)
+	}
+	if len(cfg.Services) != 1 || cfg.Services[0].Addr != "127.0.0.1:18082" {
+		t.Fatalf("services = %+v, want one expanded service", cfg.Services)
+	}
+	if !config.IsTemplateFile(file) {
+		t.Fatal("auto-discovered file not marked as template")
+	}
+}

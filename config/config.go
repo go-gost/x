@@ -20,11 +20,17 @@ var (
 	v = viper.GetViper()
 )
 
+const configName = "gost"
+
+// configSearchPaths are the directories searched by Load (and
+// FindConfigFile), in order.
+var configSearchPaths = []string{"/etc/gost/", "$HOME/.gost/", "."}
+
 func init() {
-	v.SetConfigName("gost")
-	v.AddConfigPath("/etc/gost/")
-	v.AddConfigPath("$HOME/.gost/")
-	v.AddConfigPath(".")
+	v.SetConfigName(configName)
+	for _, p := range configSearchPaths {
+		v.AddConfigPath(p)
+	}
 }
 
 var (
@@ -77,14 +83,43 @@ func IsTemplateFile(file string) bool {
 		return false
 	}
 	found := false
-	templateFiles.Range(func(_, v any) bool {
+	templateFiles.Range(func(k, v any) bool {
+		// Compare against the identity recorded at load time and against the
+		// registered path's current identity: the template may have been
+		// replaced atomically (new inode) since it was loaded.
 		if fi, ok := v.(os.FileInfo); ok && fi != nil && os.SameFile(fi, target) {
+			found = true
+			return false
+		}
+		if cur, err := os.Stat(k.(string)); err == nil && os.SameFile(cur, target) {
 			found = true
 			return false
 		}
 		return true
 	})
 	return found
+}
+
+// FindConfigFile looks for an auto-discoverable config file (gost.<ext>) in
+// the same locations and order that Load uses, and returns its path.
+func FindConfigFile() (string, bool) {
+	return findConfigFile(configSearchPaths)
+}
+
+func findConfigFile(paths []string) (string, bool) {
+	for _, p := range paths {
+		dir, err := filepath.Abs(os.ExpandEnv(p)) // as viper's AddConfigPath does
+		if err != nil {
+			continue
+		}
+		for _, ext := range viper.SupportedExts {
+			file := filepath.Join(dir, configName+"."+ext)
+			if fi, err := os.Stat(file); err == nil && !fi.IsDir() {
+				return file, true
+			}
+		}
+	}
+	return "", false
 }
 
 func Global() *Config {
