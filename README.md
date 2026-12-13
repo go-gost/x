@@ -26,6 +26,46 @@ The implementation layer for the GOST proxy framework. Every interface defined i
 | `metadata/`, `ctx/` | Metadata key-value system and context propagation |
 | `internal/` | Shared internals — not importable externally |
 
+## Named admission checks
+
+An embedding application can gate new connections on a local health check.
+Register the check once at startup, before loading configuration. This
+example uses the `admission` and `registry` packages from `github.com/go-gost/x`.
+
+```go
+err := registry.AdmissionCheckRegistry().Register("tunnel-up",
+    admission.CommandCheck(2*time.Second, "check-tunnel"))
+if err != nil {
+    return err
+}
+```
+
+The registry starts empty. Only application code can register a command,
+its fixed arguments and timeout. Configuration and the REST API reference
+it by name. The example runs `check-tunnel` directly without a shell.
+Exit status zero means success. A local script can handle any output parsing.
+
+```yaml
+admissions:
+  - name: tunnel-access
+    check: tunnel-up
+    reload: 30s
+    whitelist: true
+    matchers: ["192.0.2.0/24"]
+```
+
+Reference `tunnel-access` from a service's `admission` field. In this example
+only clients in `192.0.2.0/24` can connect, and only while the check passes.
+In blacklist mode a matching address is still denied. With no matchers or
+external address sources, the check alone decides, even in whitelist mode.
+
+The rule runs the check at startup and every `reload` interval (minimum one
+second). Connections read the cached result. The rule denies access before
+the first success, on error or timeout, and once the last success is one
+interval old. A fresh success restores access. Reloading a rule cancels its
+old check. Unknown names, non-positive intervals and combining a check with
+an admission plugin are configuration errors.
+
 ## Component pattern
 
 Every handler, listener, dialer, and connector follows the same pattern: `init()` registers a constructor into a global registry, the constructor takes functional options, and `Init(metadata.Metadata)` extracts typed configuration from the metadata key-value map.

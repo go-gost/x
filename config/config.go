@@ -278,6 +278,8 @@ type SelectorConfig struct {
 
 type AdmissionConfig struct {
 	Name string `json:"name"`
+	// Check names a locally registered check run at the reload interval.
+	Check string `yaml:",omitempty" json:"check,omitempty"`
 	// Deprecated: use whitelist instead
 	Reverse   bool          `yaml:",omitempty" json:"reverse,omitempty"`
 	Whitelist bool          `yaml:",omitempty" json:"whitelist,omitempty"`
