@@ -210,6 +210,7 @@ func TestMergeConfig_ScalarKeepsCfg1WhenCfg2Nil(t *testing.T) {
 func TestInit(t *testing.T) {
 	Init(Args{
 		CfgFiles:    []string{"test.yml"},
+		ExpandEnv:   true,
 		Services:    []string{"s1"},
 		Nodes:       []string{"n1"},
 		Debug:       true,
@@ -220,6 +221,9 @@ func TestInit(t *testing.T) {
 
 	if len(defaultParser.args.CfgFiles) != 1 || defaultParser.args.CfgFiles[0] != "test.yml" {
 		t.Fatalf("CfgFiles not set: got %v", defaultParser.args.CfgFiles)
+	}
+	if !defaultParser.args.ExpandEnv {
+		t.Fatal("ExpandEnv not set")
 	}
 	if len(defaultParser.args.Services) != 1 || defaultParser.args.Services[0] != "s1" {
 		t.Fatal("Services not set")
@@ -507,6 +511,65 @@ func TestParse_APIFlagCredentialsOverrideConfigFile(t *testing.T) {
 	}
 }
 
+func TestParse_ExpandEnv(t *testing.T) {
+	t.Setenv("GOST_TEST_SERVICE_ADDR", "127.0.0.1:18080")
+
+	for _, tt := range []struct {
+		name      string
+		expandEnv bool
+		want      string
+	}{
+		{name: "disabled", want: "${GOST_TEST_SERVICE_ADDR}"},
+		{name: "enabled", expandEnv: true, want: "127.0.0.1:18080"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// A fresh path per subtest, since ConfigFile() is global state.
+			file := filepath.Join(t.TempDir(), "config.yaml")
+			if err := os.WriteFile(file, []byte("services:\n- name: service-0\n  addr: ${GOST_TEST_SERVICE_ADDR}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			Init(Args{CfgFiles: []string{file}, ExpandEnv: tt.expandEnv})
+
+			cfg, err := Parse()
+			if err != nil {
+				t.Fatalf("Parse(): %v", err)
+			}
+			if len(cfg.Services) != 1 {
+				t.Fatalf("services = %d, want 1", len(cfg.Services))
+			}
+			if got := cfg.Services[0].Addr; got != tt.want {
+				t.Fatalf("service address = %q, want %q", got, tt.want)
+			}
+			// An expanded file must not become the API save target.
+			if recorded := config.ConfigFile() == file; recorded == tt.expandEnv {
+				t.Fatalf("ConfigFile() recorded = %v, want %v", recorded, !tt.expandEnv)
+			}
+		})
+	}
+}
+
+func TestExpandEnvRefs(t *testing.T) {
+	t.Setenv("GOST_TEST_SET", "value")
+	os.Unsetenv("GOST_TEST_UNSET")
+
+	for _, tt := range []struct{ in, want string }{
+		{"${GOST_TEST_SET}", "value"},
+		{"a-${GOST_TEST_SET}-b", "a-value-b"},
+		{"${GOST_TEST_UNSET}", "${GOST_TEST_UNSET}"},
+		{"$${GOST_TEST_SET}", "${GOST_TEST_SET}"},
+		{"$GOST_TEST_SET", "$GOST_TEST_SET"},
+		{"$1", "$1"},
+		{"pa$$word", "pa$$word"},
+		{"$$", "$$"},
+		{"${1}", "${1}"},
+		{"${}", "${}"},
+	} {
+		if got := expandEnvRefs(tt.in); got != tt.want {
+			t.Errorf("expandEnvRefs(%q) = %q, want %q", tt.in, got, tt.want)
+		}
+	}
+}
+
 func TestIsHTTPURL(t *testing.T) {
 	tests := []struct {
 		input    string
@@ -694,5 +757,31 @@ func TestParse_FileAndURL(t *testing.T) {
 	}
 	if got.Log == nil || got.Log.Level != "debug" {
 		t.Fatal("Log.Level not set from URL config")
+	}
+}
+
+// TestParse_ExpandEnvAutoDiscovered checks that a gost.yaml found through
+// auto-discovery (no -C) is expanded and marked as a template.
+func TestParse_ExpandEnvAutoDiscovered(t *testing.T) {
+	t.Setenv("GOST_TEST_AUTO_ADDR", "127.0.0.1:18082")
+
+	file := filepath.Join(t.TempDir(), "gost.yaml")
+	if err := os.WriteFile(file, []byte("services:\n- name: service-0\n  addr: ${GOST_TEST_AUTO_ADDR}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	orig := findConfigFile
+	findConfigFile = func() (string, bool) { return file, true }
+	t.Cleanup(func() { findConfigFile = orig })
+
+	Init(Args{ExpandEnv: true})
+	cfg, err := Parse()
+	if err != nil {
+		t.Fatalf("Parse(): %v", err)
+	}
+	if len(cfg.Services) != 1 || cfg.Services[0].Addr != "127.0.0.1:18082" {
+		t.Fatalf("services = %+v, want one expanded service", cfg.Services)
+	}
+	if !config.IsTemplateFile(file) {
+		t.Fatal("auto-discovered file not marked as template")
 	}
 }
