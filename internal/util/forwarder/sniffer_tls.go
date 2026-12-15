@@ -267,7 +267,8 @@ func (h *Sniffer) terminateTLS(ctx context.Context, conn, cc net.Conn, clientHel
 
 	// cache the tls server handshake record.
 	wb := &bytes.Buffer{}
-	conn = xnet.NewReadWriteConn(conn, io.MultiWriter(wb, conn), conn)
+	capture := sniffing.NewCaptureWriter(conn, wb)
+	conn = xnet.NewReadWriteConn(conn, capture, conn)
 
 	serverConn := tls.Server(conn, &tls.Config{
 		NextProtos: nextProtos,
@@ -307,6 +308,8 @@ func (h *Sniffer) terminateTLS(ctx context.Context, conn, cc net.Conn, clientHel
 		},
 	})
 	handshakeErr := serverConn.HandshakeContext(ctx)
+	// conn stays in use: without the stop, wb keeps every byte sent to the client until the connection closes.
+	capture.Stop()
 	if record, _ := dissector.ReadRecord(wb); record != nil {
 		wb.Reset()
 		record.WriteTo(wb)
