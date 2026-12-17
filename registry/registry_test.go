@@ -428,11 +428,12 @@ func TestAutherRegistry_Delegate(t *testing.T) {
 
 func TestAutherRegistry_NilUnderlying(t *testing.T) {
 	r := new(autherRegistry)
-	w := r.Get("ghost")
-	// No underlying value registered → should return ("", true) per wrapper default.
+	r.Register("a", &mockAuther{valid: true})
+	w := r.Get("a")
+	r.Unregister("a")
 	id, ok := w.Authenticate(context.Background(), "u", "p")
-	if !ok || id != "" {
-		t.Fatalf("nil underlying = (%q, %v), want (\"\", true)", id, ok)
+	if ok || id != "" {
+		t.Fatalf("nil underlying = (%q, %v), want (\"\", false)", id, ok)
 	}
 }
 

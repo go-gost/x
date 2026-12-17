@@ -168,6 +168,9 @@ func (p *parser) Parse() (*config.Config, error) {
 		applyMetricsAddr(cfg.Metrics, p.args.MetricsAddr)
 	}
 
+	if err := cfg.ValidateAutherReferences(); err != nil {
+		return nil, err
+	}
 	return cfg, nil
 }
 

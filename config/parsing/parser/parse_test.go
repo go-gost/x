@@ -11,6 +11,21 @@ import (
 	"github.com/go-gost/x/config"
 )
 
+func TestParse_ValidatesAutherReferencesAfterMerging(t *testing.T) {
+	p := &parser{args: Args{CfgFiles: []string{
+		`{"services":[{"name":"svc","handler":{"auther":"shared"}}]}`,
+	}}}
+	const want = `service "svc" handler: auther "shared" not found`
+	if _, err := p.Parse(); err == nil || err.Error() != want {
+		t.Fatalf("Parse() = %v, want %q", err, want)
+	}
+
+	p.args.CfgFiles = append(p.args.CfgFiles, `{"authers":[{"name":"shared"}]}`)
+	if _, err := p.Parse(); err != nil {
+		t.Fatalf("Parse() with a definition in a later source: %v", err)
+	}
+}
+
 func TestMergeConfig_NilBoth(t *testing.T) {
 	got := mergeConfig(nil, nil)
 	if got != nil {
