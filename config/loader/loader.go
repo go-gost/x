@@ -77,6 +77,9 @@ func (l *loader) Load(cfg *config.Config) error {
 	if cfg == nil {
 		return nil
 	}
+	if err := cfg.ValidateAutherReferences(); err != nil {
+		return err
+	}
 
 	logCfg := cfg.Log
 	if logCfg == nil {

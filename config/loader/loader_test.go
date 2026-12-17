@@ -18,6 +18,7 @@ import (
 	"github.com/go-gost/core/logger"
 	"github.com/go-gost/core/metadata"
 	reg "github.com/go-gost/core/registry"
+	xauth "github.com/go-gost/x/auth"
 	"github.com/go-gost/x/config"
 	"github.com/go-gost/x/dashboard"
 	xlogger "github.com/go-gost/x/logger"
@@ -742,13 +743,21 @@ func TestRegister_Services(t *testing.T) {
 	r := registry.ServiceRegistry()
 	name := "test-service"
 	t.Cleanup(func() { r.Unregister(name) })
+	const autherName = "test-service-auther"
+	t.Cleanup(func() { registry.AutherRegistry().Unregister(autherName) })
 
 	cfg := &config.Config{
+		Authers: []*config.AutherConfig{{Name: autherName}},
 		Services: []*config.ServiceConfig{
-			{Name: name, Addr: ":0"},
+			{
+				Name:     name,
+				Addr:     ":0",
+				Listener: &config.ListenerConfig{Auther: autherName},
+				Handler:  &config.HandlerConfig{Authers: []string{"", autherName}},
+			},
 		},
 	}
-	if err := register(cfg); err != nil {
+	if err := Load(cfg); err != nil {
 		t.Fatalf("unexpected error: %v", err)
 	}
 	if !r.IsRegistered(name) {
@@ -877,6 +886,41 @@ func TestLoad_EmptyConfig(t *testing.T) {
 	cfg := &config.Config{}
 	if err := Load(cfg); err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+}
+
+func TestLoad_MissingAutherReference(t *testing.T) {
+	const missing = "missing-auther"
+	tests := []struct {
+		name string
+		cfg  config.Config
+		want string
+	}{
+		{"listener", config.Config{Services: []*config.ServiceConfig{{Name: "svc", Listener: &config.ListenerConfig{Auther: missing}}}}, `service "svc" listener`},
+		{"handler", config.Config{Services: []*config.ServiceConfig{{Name: "svc", Handler: &config.HandlerConfig{Auther: missing}}}}, `service "svc" handler`},
+		{"listener list", config.Config{Services: []*config.ServiceConfig{{Name: "svc", Listener: &config.ListenerConfig{Authers: []string{"valid", missing}}}}}, `service "svc" listener`},
+		{"handler list", config.Config{Services: []*config.ServiceConfig{{Name: "svc", Handler: &config.HandlerConfig{Authers: []string{"valid", missing}}}}}, `service "svc" handler`},
+		{"api", config.Config{API: &config.APIConfig{Auther: missing}}, "api"},
+		{"metrics", config.Config{Metrics: &config.MetricsConfig{Auther: missing}}, "metrics"},
+	}
+
+	r := registry.AutherRegistry()
+	if err := r.Register(missing, xauth.NewAuthenticator()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { r.Unregister(missing) })
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			tt.cfg.Authers = []*config.AutherConfig{{Name: "valid"}}
+			want := fmt.Sprintf("%s: auther %q not found", tt.want, missing)
+			if err := Load(&tt.cfg); err == nil || err.Error() != want {
+				t.Fatalf("Load() = %v, want %q", err, want)
+			}
+			if !r.IsRegistered(missing) {
+				t.Fatal("invalid config changed the auther registry")
+			}
+		})
 	}
 }
 

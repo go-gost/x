@@ -143,6 +143,10 @@ func createService(ctx *gin.Context) {
 		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("service %s already exists", name)))
 		return
 	}
+	if err := req.Data.ValidateAutherReferences(registry.AutherRegistry().IsRegistered); err != nil {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		return
+	}
 
 	svc, err := parser.ParseService(&req.Data)
 	if err != nil {
@@ -205,9 +209,12 @@ func updateService(ctx *gin.Context) {
 		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeNotFound, fmt.Sprintf("service %s not found", name)))
 		return
 	}
-	old.Close()
-
 	req.Data.Name = name
+	if err := req.Data.ValidateAutherReferences(registry.AutherRegistry().IsRegistered); err != nil {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		return
+	}
+	old.Close()
 
 	svc, err := parser.ParseService(&req.Data)
 	if err != nil {

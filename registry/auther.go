@@ -37,7 +37,7 @@ type autherWrapper struct {
 func (w *autherWrapper) Authenticate(ctx context.Context, user, password string, opts ...auth.Option) (string, bool) {
 	v := w.r.get(w.name)
 	if v == nil {
-		return "", true
+		return "", false
 	}
 	return v.Authenticate(ctx, user, password, opts...)
 }

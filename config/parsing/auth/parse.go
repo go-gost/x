@@ -200,9 +200,7 @@ func parseInfo(r io.Reader, max int) (infos []*url.Userinfo, err error) {
 	return
 }
 
-// List resolves one or more authenticator names from the registry. It returns
-// only the authenticators that were found, skipping any that are not
-// registered.
+// List returns registry wrappers for the nonempty authenticator names.
 func List(name string, names ...string) []auth.Authenticator {
 	var authers []auth.Authenticator
 	if auther := registry.AutherRegistry().Get(name); auther != nil {

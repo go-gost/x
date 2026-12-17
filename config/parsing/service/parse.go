@@ -71,6 +71,9 @@ var plaintextListeners = map[string]bool{
 // pre/post hooks, stats, etc.). It returns an error if the listener or handler
 // type is unknown or if construction of any sub-component fails.
 func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
+	if err := cfg.ValidateAutherReferences(registry.AutherRegistry().IsRegistered); err != nil {
+		return nil, err
+	}
 	if cfg.Listener == nil {
 		cfg.Listener = &config.ListenerConfig{}
 	}
