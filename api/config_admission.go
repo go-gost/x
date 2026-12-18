@@ -2,13 +2,14 @@ package api
 
 import (
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/go-gost/x/config"
-	"github.com/go-gost/x/dashboard"
 	parser "github.com/go-gost/x/config/parsing/admission"
+	"github.com/go-gost/x/dashboard"
 	"github.com/go-gost/x/registry"
 )
 
@@ -123,7 +124,10 @@ func createAdmission(ctx *gin.Context) {
 	//       200: createAdmissionResponse
 
 	var req createAdmissionRequest
-	ctx.ShouldBindJSON(&req.Data)
+	if err := ctx.ShouldBindJSON(&req.Data); err != nil {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		return
+	}
 
 	name := strings.TrimSpace(req.Data.Name)
 	if name == "" {
@@ -137,10 +141,7 @@ func createAdmission(ctx *gin.Context) {
 		return
 	}
 
-	v := parser.ParseAdmission(&req.Data)
-
-	if err := registry.AdmissionRegistry().Register(name, dashboard.WrapAdmission(name, v)); err != nil {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("admission %s already exists", name)))
+	if !registerAdmission(ctx, &req.Data, false) {
 		return
 	}
 
@@ -182,7 +183,10 @@ func updateAdmission(ctx *gin.Context) {
 
 	var req updateAdmissionRequest
 	ctx.ShouldBindUri(&req)
-	ctx.ShouldBindJSON(&req.Data)
+	if err := ctx.ShouldBindJSON(&req.Data); err != nil {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		return
+	}
 
 	name := strings.TrimSpace(req.Admission)
 
@@ -193,12 +197,7 @@ func updateAdmission(ctx *gin.Context) {
 
 	req.Data.Name = name
 
-	v := parser.ParseAdmission(&req.Data)
-
-	registry.AdmissionRegistry().Unregister(name)
-
-	if err := registry.AdmissionRegistry().Register(name, dashboard.WrapAdmission(name, v)); err != nil {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("admission %s already exists", name)))
+	if !registerAdmission(ctx, &req.Data, true) {
 		return
 	}
 
@@ -215,6 +214,28 @@ func updateAdmission(ctx *gin.Context) {
 	ctx.JSON(http.StatusOK, Response{
 		Msg: "OK",
 	})
+}
+
+// Resolve the check before replacing a working rule. If another request wins
+// the registration race, stop the unused controller's background work.
+func registerAdmission(ctx *gin.Context, cfg *config.AdmissionConfig, replace bool) bool {
+	v, err := parser.ParseAdmissionWithError(cfg)
+	if err != nil {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		return false
+	}
+	r := registry.AdmissionRegistry()
+	if replace {
+		r.Unregister(cfg.Name)
+	}
+	if err := r.Register(cfg.Name, dashboard.WrapAdmission(cfg.Name, v)); err != nil {
+		if closer, ok := v.(io.Closer); ok {
+			closer.Close()
+		}
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("admission %s already exists", cfg.Name)))
+		return false
+	}
+	return true
 }
 
 // swagger:parameters deleteAdmissionRequest

@@ -7,6 +7,7 @@ package loader
 
 import (
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/go-gost/core/admission"
@@ -131,6 +132,38 @@ func unregisterAll[T any](r reg.Registry[T]) {
 	}
 }
 
+// Resolve all local checks before retiring the current admissions. Only
+// controllers successfully handed to the registry may keep polling.
+func registerAdmissions(configs []*config.AdmissionConfig) error {
+	var pending []named[admission.Admission]
+	defer func() {
+		for _, entry := range pending {
+			if closer, ok := entry.v.(io.Closer); ok {
+				closer.Close()
+			}
+		}
+	}()
+	for _, c := range configs {
+		if c.Name == "" {
+			continue
+		}
+		a, err := admission_parser.ParseAdmissionWithError(c)
+		if err != nil {
+			return fmt.Errorf("admission %q: %w", c.Name, err)
+		}
+		pending = append(pending, named[admission.Admission]{c.Name, dashboard.WrapAdmission(c.Name, a)})
+	}
+	r := registry.AdmissionRegistry()
+	unregisterAll(r)
+	for len(pending) > 0 {
+		if err := r.Register(pending[0].name, pending[0].v); err != nil {
+			return err
+		}
+		pending = pending[1:]
+	}
+	return nil
+}
+
 // register parses config sections and registers them into the global
 // registries. Groups are processed in dependency order: leaf components
 // first, then hops, chains, and finally services. This ensures that
@@ -167,14 +200,8 @@ func register(cfg *config.Config) error {
 		}
 	}
 
-	{
-		var entries []named[admission.Admission]
-		for _, c := range cfg.Admissions {
-			entries = append(entries, named[admission.Admission]{c.Name, dashboard.WrapAdmission(c.Name, admission_parser.ParseAdmission(c))})
-		}
-		if err := registerGroup(entries, registry.AdmissionRegistry()); err != nil {
-			return err
-		}
+	if err := registerAdmissions(cfg.Admissions); err != nil {
+		return err
 	}
 
 	{
