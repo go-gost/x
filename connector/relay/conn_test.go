@@ -1,12 +1,15 @@
 package relay
 
 import (
+	"bytes"
+	"encoding/binary"
 	"errors"
 	"io"
 	"net"
 	"testing"
 	"time"
 
+	relayproto "github.com/go-gost/relay"
 	xio "github.com/go-gost/x/internal/io"
 )
 
@@ -88,6 +91,64 @@ func TestTCPConnHalfCloseUnsupported(t *testing.T) {
 
 // The wrapped conn is a net.Conn, so the rest of the interface must keep
 // working.
+// A UDP caller may read first (for example a handler sniffing the server
+// response). udpConn buffers the request header until the first Write, so Read
+// has to flush it before waiting for the response or the peer never answers.
+func TestUDPConnReadSendsBufferedRequest(t *testing.T) {
+	client, server := net.Pipe()
+	defer client.Close()
+	defer server.Close()
+
+	req := &relayproto.Request{
+		Version: relayproto.Version1,
+		Cmd:     relayproto.CmdConnect | relayproto.FUDP,
+		Features: []relayproto.Feature{
+			&relayproto.NetworkFeature{Network: relayproto.NetworkUDP},
+		},
+	}
+	wbuf := &bytes.Buffer{}
+	if _, err := req.WriteTo(wbuf); err != nil {
+		t.Fatal(err)
+	}
+	cc := &udpConn{Conn: client, wbuf: wbuf}
+
+	serverErr := make(chan error, 1)
+	go func() {
+		var got relayproto.Request
+		if _, err := got.ReadFrom(server); err != nil {
+			serverErr <- err
+			return
+		}
+		resp := &relayproto.Response{Version: relayproto.Version1, Status: relayproto.StatusOK}
+		if _, err := resp.WriteTo(server); err != nil {
+			serverErr <- err
+			return
+		}
+		var hdr [2]byte
+		binary.BigEndian.PutUint16(hdr[:], 5)
+		if _, err := server.Write(append(hdr[:], "hello"...)); err != nil {
+			serverErr <- err
+			return
+		}
+		serverErr <- nil
+	}()
+
+	if err := client.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 16)
+	n, err := cc.Read(buf)
+	if err != nil {
+		t.Fatalf("Read() error = %v", err)
+	}
+	if string(buf[:n]) != "hello" {
+		t.Fatalf("Read() = %q, want %q", buf[:n], "hello")
+	}
+	if err := <-serverErr; err != nil {
+		t.Fatalf("server: %v", err)
+	}
+}
+
 func TestTCPConnStillAConn(t *testing.T) {
 	tc := &tcpConn{Conn: &plainConn{}}
 	var _ net.Conn = tc
