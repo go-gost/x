@@ -3,11 +3,13 @@ package redirect
 import (
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"time"
 
 	quicdissector "github.com/go-gost/quic-dissector"
+	dissector "github.com/go-gost/tls-dissector"
 
 	"github.com/go-gost/core/bypass"
 	"github.com/go-gost/core/handler"
@@ -141,29 +143,52 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 
 	var clientDgram []byte // saved for QUIC ServerHello sniff from upstream
 	var routeHost string
+	var sniffedDgrams [][]byte
 
 	if h.md.sniffing {
 		if h.md.sniffingTimeout > 0 {
 			conn.SetReadDeadline(time.Now().Add(h.md.sniffingTimeout))
 		}
 
+		const maxSniffDatagrams = 8
 		dgram := make([]byte, 8192)
 		n, readErr := conn.Read(dgram)
-		dgram = dgram[:n]
+		if readErr != nil {
+			if h.md.sniffingTimeout > 0 {
+				conn.SetReadDeadline(time.Time{})
+			}
+			log.Debugf("udp sniff read: %v", readErr)
+			return readErr
+		}
+		dgrams := [][]byte{dgram[:n]}
+		clientDgram = dgrams[0]
+
+		// A ClientHello can span more than one Initial datagram. Keep reading
+		// while the first datagram is a parsable QUIC Initial whose ClientHello
+		// is still incomplete, until it parses or the sniff deadline expires.
+		var info *dissector.ClientHelloInfo
+		var sniffErr error
+		for {
+			info, sniffErr = quicdissector.SniffQUIC(copyDatagrams(dgrams)...)
+			if sniffErr == nil || errors.Is(sniffErr, quicdissector.ErrNotQUIC) || len(dgrams) >= maxSniffDatagrams {
+				break
+			}
+			dgram := make([]byte, 8192)
+			n, readErr := conn.Read(dgram)
+			if readErr != nil {
+				log.Debugf("udp sniff read: %v", readErr)
+				break
+			}
+			dgrams = append(dgrams, dgram[:n])
+		}
 
 		if h.md.sniffingTimeout > 0 {
 			conn.SetReadDeadline(time.Time{})
 		}
+		sniffedDgrams = dgrams
 
-		if readErr != nil {
-			log.Debugf("udp sniff read: %v", readErr)
-			return readErr
-		}
-
-		info, sniffErr := quicdissector.SniffQUIC(dgram)
 		if sniffErr == nil {
-			clientDgram = dgram
-			sniffing.PopulateQUICClientHello(dgram, info, ro)
+			sniffing.PopulateQUICClientHello(clientDgram, info, ro)
 
 			if info.ServerName != "" {
 				port := "443"
@@ -185,7 +210,6 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			}
 		}
 
-		conn = xnet.NewReadWriteConn(io.MultiReader(bytes.NewReader(dgram), conn), conn, conn)
 	}
 
 	var buf bytes.Buffer
@@ -200,6 +224,16 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		return err
 	}
 	defer cc.Close()
+
+	// Send the datagrams consumed while sniffing before waiting for an upstream
+	// response: a proxy server may hold its response until it has data, and a
+	// direct QUIC server only answers the ClientHello it has not received yet.
+	for _, d := range sniffedDgrams {
+		if _, err := cc.Write(d); err != nil {
+			log.Debugf("udp write: %v", err)
+			return err
+		}
+	}
 
 	// QUIC ServerHello sniff from upstream response.
 	if clientDgram != nil {
@@ -219,7 +253,9 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		}
 		if n > 0 {
 			sdgram = sdgram[:n]
-			if sh, shErr := quicdissector.SniffQUICServerHello(clientDgram, sdgram); shErr == nil {
+			// Sniffing decrypts the header in place; keep the datagram intact
+			// for the client.
+			if sh, shErr := quicdissector.SniffQUICServerHello(clientDgram, append([]byte(nil), sdgram...)); shErr == nil {
 				sniffing.PopulateQUICServerHello(sh, ro)
 			}
 			cc = xnet.NewReadWriteConn(io.MultiReader(bytes.NewReader(sdgram), cc), cc, cc)
@@ -241,6 +277,16 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 	}).Infof("%s >-< %s", conn.RemoteAddr(), dstAddr)
 
 	return nil
+}
+
+// copyDatagrams returns copies safe for the QUIC dissector, which decrypts
+// packet headers in place.
+func copyDatagrams(dgrams [][]byte) [][]byte {
+	out := make([][]byte, len(dgrams))
+	for i, d := range dgrams {
+		out[i] = append([]byte(nil), d...)
+	}
+	return out
 }
 
 func (h *redirectHandler) checkRateLimit(addr net.Addr) bool {

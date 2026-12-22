@@ -1,11 +1,13 @@
 package redirect
 
 import (
+	"bytes"
 	"context"
 	"encoding/hex"
 	"errors"
 	"io"
 	"net"
+	"sync"
 	"testing"
 	"time"
 
@@ -52,6 +54,7 @@ func (c *stubConn) SetWriteDeadline(time.Time) error { return nil }
 type recordingRouter struct {
 	addrs      []string
 	routeHosts []string
+	conn       net.Conn
 }
 
 func (r *recordingRouter) Options() *chain.RouterOptions { return nil }
@@ -59,6 +62,9 @@ func (r *recordingRouter) Options() *chain.RouterOptions { return nil }
 func (r *recordingRouter) Dial(ctx context.Context, _ string, addr string, _ ...chain.DialOption) (net.Conn, error) {
 	r.addrs = append(r.addrs, addr)
 	r.routeHosts = append(r.routeHosts, ictx.RouteHostFromContext(ctx))
+	if r.conn != nil {
+		return r.conn, nil
+	}
 	return nil, errStubDial
 }
 
@@ -102,6 +108,71 @@ func TestHandler_QUICSniffedHostIsRouteHost(t *testing.T) {
 	}
 	if len(router.routeHosts) != 1 || router.routeHosts[0] != "example.com:443" {
 		t.Fatalf("route hosts = %v, want [example.com:443]", router.routeHosts)
+	}
+}
+
+type capturedConn struct {
+	mu      sync.Mutex
+	written bytes.Buffer
+	closed  bool
+}
+
+func (c *capturedConn) Read([]byte) (int, error) { return 0, io.EOF }
+func (c *capturedConn) Write(b []byte) (int, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.written.Write(b)
+}
+func (c *capturedConn) Close() error        { c.closed = true; return nil }
+func (c *capturedConn) LocalAddr() net.Addr { return stubAddr{network: "udp", addr: "192.0.2.1:40000"} }
+func (c *capturedConn) RemoteAddr() net.Addr {
+	return stubAddr{network: "udp", addr: "203.0.113.9:443"}
+}
+func (c *capturedConn) SetDeadline(time.Time) error      { return nil }
+func (c *capturedConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *capturedConn) SetWriteDeadline(time.Time) error { return nil }
+
+// A ClientHello may span multiple QUIC Initial datagrams. The handler must
+// reassemble them for sniffing, route by the host, and replay every datagram
+// upstream byte-for-byte: the dissector decrypts headers in place.
+func TestHandler_QUICMultiDatagramSniffAndReplay(t *testing.T) {
+	const packet1Hex = "c200000001081122334455667788042233445500404077dea2ddaf1ddff2ddf14bc601845c562444729bf2a362c082c2ef3aed22732913a0edd29db8aaa163beea62de383eb7c012366e5de8114d107d195e60d2c2cb"
+	const packet2Hex = "cb00000001081122334455667788042233445500404124de8edc81d177a6def2245003564c562a44729097db03adf2ae8a148e4d1e2938a0e8d69ebca9a263aeea67d8fb171fa35394f610a24f811d857a8bb4f8e5fafa"
+	p1, err := hex.DecodeString(packet1Hex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p2, err := hex.DecodeString(packet2Hex)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := &capturedConn{}
+	router := &recordingRouter{conn: upstream}
+	h := NewHandler(
+		handler.RouterOption(router),
+		handler.LoggerOption(xlogger.NewLogger()),
+	)
+	if err := h.Init(mdata.NewMetadata(map[string]any{
+		"sniffing":         true,
+		"sniffing.timeout": "1s",
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	conn := &stubConn{
+		local:  stubAddr{network: "udp", addr: "203.0.113.9:443"},
+		remote: stubAddr{network: "udp", addr: "192.0.2.10:50000"},
+		dgrams: [][]byte{p1, p2},
+	}
+	if err := h.Handle(context.Background(), conn); err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+	if len(router.routeHosts) != 1 || router.routeHosts[0] != "example.com:443" {
+		t.Fatalf("route hosts = %v, want [example.com:443]", router.routeHosts)
+	}
+	if got, want := upstream.written.Bytes(), append(append([]byte(nil), p1...), p2...); !bytes.Equal(got, want) {
+		t.Fatalf("upstream received %d bytes, want the two intact datagrams (%d bytes)", len(got), len(want))
 	}
 }
 
