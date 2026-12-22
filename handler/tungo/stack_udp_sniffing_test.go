@@ -227,6 +227,7 @@ func TestHandleUDPConnQUICMultiDatagramSniffAndReplay(t *testing.T) {
 	router := &udpTestRouter{conn: upstream}
 	h := &transportHandler{
 		sniffing:        true,
+		sniffingUDP:     true,
 		sniffingTimeout: time.Second,
 		udpTimeout:      100 * time.Millisecond,
 		opts:            &handler.Options{Router: router, Logger: xlogger.Nop(), Service: "test"},
@@ -287,6 +288,41 @@ func TestHandleUDPConnNoSniffedHostLeavesRouteHostEmpty(t *testing.T) {
 	}
 }
 
+// UDP sniffing is opt-in through sniffing.udp: sniffing alone drives the TCP
+// HTTP/TLS sniffer and must not start reading UDP datagrams before dialing.
+func TestHandleUDPConnSniffingAloneDoesNotSniffUDP(t *testing.T) {
+	// QUIC v1 Initial carrying a TLS ClientHello with SNI example.com.
+	const packetHex = "cc00000001086f936b8de781045e0854deaa48651772be00407155a616bd1cd5c03b4dad3b8faf43694eb65083a311d645bfeac41cdf76fe5235c1ff5abee625d4008250be6ecf190fc486c522e94c1a28377e1e328a5ac8dccdaa3ac55d6af33f4480efa9e91b3663f396a1cba3a73382612009ba1774d9f64db73830fb8238dc1b272ab5adc7a175117b"
+	dgram, err := hex.DecodeString(packetHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := &udpCapturedConn{}
+	router := &udpTestRouter{conn: upstream}
+	h := &transportHandler{
+		sniffing:        true,
+		sniffingTimeout: time.Second,
+		udpTimeout:      100 * time.Millisecond,
+		opts:            &handler.Options{Router: router, Logger: xlogger.Nop(), Service: "test"},
+	}
+	conn := &fakeUDPConn{id: udpTestID(), incoming: [][]byte{dgram}}
+	h.handleUDPConn(conn)
+
+	if len(router.calls) != 1 {
+		t.Fatalf("got %d dials %v, want 1", len(router.calls), router.calls)
+	}
+	if router.calls[0].routeHost != "" {
+		t.Fatalf("dial routed by %q, want empty when sniffing.udp is off", router.calls[0].routeHost)
+	}
+	upstream.mu.Lock()
+	written := upstream.written
+	upstream.mu.Unlock()
+	if len(written) != 1 || !bytes.Equal(written[0], dgram) {
+		t.Fatalf("upstream datagrams = %q, want the original datagram", written)
+	}
+}
+
 // The first upstream response read for QUIC ServerHello sniffing must reach
 // the client byte-for-byte, not be consumed by the sniffer.
 func TestHandleUDPConnQUICServerHelloDatagramIsDelivered(t *testing.T) {
@@ -302,6 +338,7 @@ func TestHandleUDPConnQUICServerHelloDatagramIsDelivered(t *testing.T) {
 	router := &udpTestRouter{conn: upstream}
 	h := &transportHandler{
 		sniffing:        true,
+		sniffingUDP:     true,
 		sniffingTimeout: 100 * time.Millisecond,
 		udpTimeout:      100 * time.Millisecond,
 		opts:            &handler.Options{Router: router, Logger: xlogger.Nop(), Service: "test"},
