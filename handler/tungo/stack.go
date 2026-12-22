@@ -5,12 +5,16 @@ import (
 	"bytes"
 	"context"
 	"crypto/tls"
+	"errors"
 	"io"
 	"net"
 	"net/netip"
 	"strings"
 	"sync"
 	"time"
+
+	quicdissector "github.com/go-gost/quic-dissector"
+	dissector "github.com/go-gost/tls-dissector"
 
 	"github.com/go-gost/core/bypass"
 	"github.com/go-gost/core/common/bufpool"
@@ -349,22 +353,188 @@ func (h *transportHandler) handleUDPConn(uc adapter.UDPConn) {
 		}).Infof("%s >< %s", remoteAddr.String(), dstAddr.String())
 	}()
 
-	cc, err := h.opts.Router.Dial(ictx.ContextWithRecorderObject(ctx, ro), "udp", dstAddr.String())
+	var clientDgram []byte
+	var routeHost string
+	var sniffedDgrams [][]byte
+	var dnsRequest bool
+
+	if h.sniffing || h.sniffingUDP {
+		if h.sniffingTimeout > 0 {
+			conn.SetReadDeadline(time.Now().Add(h.sniffingTimeout))
+		}
+
+		const maxSniffDatagrams = 8
+		dgram := make([]byte, 8192)
+		n, readErr := conn.Read(dgram)
+		if readErr != nil {
+			if h.sniffingTimeout > 0 {
+				conn.SetReadDeadline(time.Time{})
+			}
+			log.Debugf("udp sniff read: %v", readErr)
+			return
+		}
+		dgrams := [][]byte{dgram[:n]}
+
+		// A ClientHello can span more than one Initial datagram. Keep reading
+		// while the first datagram is a parsable QUIC Initial whose ClientHello
+		// is still incomplete, until it parses or the sniff deadline expires.
+		const defaultExtraSniffTimeout = 500 * time.Millisecond
+		var info *dissector.ClientHelloInfo
+		var sniffErr error
+		extraDeadlineSet := false
+		for {
+			info, sniffErr = quicdissector.SniffQUIC(copyDatagrams(dgrams)...)
+			if sniffErr == nil || errors.Is(sniffErr, quicdissector.ErrNotQUIC) || len(dgrams) >= maxSniffDatagrams {
+				break
+			}
+			if h.sniffingTimeout <= 0 && !extraDeadlineSet {
+				conn.SetReadDeadline(time.Now().Add(defaultExtraSniffTimeout))
+				extraDeadlineSet = true
+			}
+			dgram := make([]byte, 8192)
+			n, readErr := conn.Read(dgram)
+			if readErr != nil {
+				log.Debugf("udp sniff read: %v", readErr)
+				break
+			}
+			dgrams = append(dgrams, dgram[:n])
+		}
+
+		if h.sniffingTimeout > 0 || extraDeadlineSet {
+			conn.SetReadDeadline(time.Time{})
+		}
+		sniffedDgrams = dgrams
+
+		if sniffErr == nil {
+			clientDgram = dgrams[0]
+			sniffing.PopulateQUICClientHello(clientDgram, info, ro)
+
+			if info.ServerName != "" {
+				port := "443"
+				if _, p, err := net.SplitHostPort(dstAddr.String()); err == nil && p != "" {
+					port = p
+				}
+				ro.Host = net.JoinHostPort(info.ServerName, port)
+				routeHost = ro.Host
+				log = log.WithFields(map[string]any{
+					"host":  ro.Host,
+					"proto": ro.Proto,
+				})
+			}
+		} else {
+			msg := &dns.Msg{}
+			if msg.Unpack(dgrams[0]) == nil && len(msg.Question) > 0 {
+				dnsRequest = true
+				ro.Proto = "dns"
+				ro.DNS = &xrecorder.DNSRecorderObject{
+					ID:       int(msg.Id),
+					Name:     msg.Question[0].Name,
+					Class:    dns.Class(msg.Question[0].Qclass).String(),
+					Type:     dns.Type(msg.Question[0].Qtype).String(),
+					Question: msg.String(),
+				}
+			}
+		}
+	}
+
+	dialCtx := ictx.ContextWithRecorderObject(ctx, ro)
+	if routeHost != "" {
+		dialCtx = ictx.ContextWithRouteHost(dialCtx, routeHost)
+	}
+	cc, err := h.opts.Router.Dial(dialCtx, "udp", dstAddr.String())
 	if err != nil {
 		log.Errorf("dial %s: %v", dstAddr.String(), err)
 		return
 	}
 	defer cc.Close()
 
+	// Send the datagrams consumed while sniffing before waiting for an upstream
+	// response: a direct QUIC server only answers the ClientHello it has not
+	// received yet, and the proxy may hold its response until it has data.
+	for _, d := range sniffedDgrams {
+		if _, err := cc.Write(d); err != nil {
+			log.Debugf("udp write: %v", err)
+			return
+		}
+	}
+
+	if dnsRequest {
+		// The DNS request was consumed while sniffing; complete the single
+		// request/response exchange and end the session.
+		timeout := h.udpTimeout
+		if timeout <= 0 {
+			timeout = udpSessionTimeout
+		}
+		cc.SetReadDeadline(time.Now().Add(timeout))
+		buf := make([]byte, 8192)
+		n, readErr := cc.Read(buf)
+		if ne, ok := readErr.(net.Error); ok && ne.Timeout() {
+			log.Debugf("udp read timeout: %v", readErr)
+		} else if readErr != nil && readErr != io.EOF {
+			log.Debugf("udp read: %v", readErr)
+		}
+		if n > 0 {
+			dgram := buf[:n]
+			msg := &dns.Msg{}
+			if msg.Unpack(dgram) == nil && len(msg.Question) > 0 && ro.DNS != nil {
+				ro.DNS.Answer = msg.String()
+			}
+			if _, err := conn.Write(dgram); err != nil {
+				log.Debugf("udp write: %v", err)
+				return
+			}
+		}
+	} else if clientDgram != nil {
+		// QUIC ServerHello sniff from upstream response.
+		respTimeout := h.sniffingTimeout
+		if respTimeout <= 0 {
+			respTimeout = 500 * time.Millisecond
+		}
+		cc.SetReadDeadline(time.Now().Add(respTimeout))
+
+		sdgram := make([]byte, 8192)
+		n, readErr := cc.Read(sdgram)
+
+		cc.SetReadDeadline(time.Time{})
+
+		if readErr != nil {
+			log.Debugf("udp server sniff read: %v", readErr)
+		}
+		if n > 0 {
+			sdgram = sdgram[:n]
+			// Sniffing decrypts the header in place; keep the datagram intact
+			// for the client.
+			if sh, shErr := quicdissector.SniffQUICServerHello(clientDgram, append([]byte(nil), sdgram...)); shErr == nil {
+				sniffing.PopulateQUICServerHello(sh, ro)
+			}
+			if _, err := conn.Write(sdgram); err != nil {
+				log.Debugf("udp write: %v", err)
+				return
+			}
+		}
+	}
+
 	ro.SrcAddr = cc.LocalAddr().String()
 	log = log.WithFields(map[string]any{"src": ro.SrcAddr})
 
 	t := time.Now()
 	log.Infof("%s <-> %s", remoteAddr, dstAddr)
-	h.pipePacketData(conn, cc, ro)
+	if !dnsRequest {
+		h.pipePacketData(conn, cc, ro)
+	}
 	log.WithFields(map[string]any{
 		"duration": time.Since(t),
 	}).Infof("%s >-< %s", remoteAddr, dstAddr)
+}
+
+// copyDatagrams returns copies safe for the QUIC dissector, which decrypts
+// packet headers in place.
+func copyDatagrams(dgrams [][]byte) [][]byte {
+	out := make([][]byte, len(dgrams))
+	for i, d := range dgrams {
+		out[i] = append([]byte(nil), d...)
+	}
+	return out
 }
 
 func (h *transportHandler) pipePacketData(conn1, conn2 net.Conn, ro *xrecorder.HandlerRecorderObject) {
@@ -381,13 +551,15 @@ func (h *transportHandler) pipePacketData(conn1, conn2 net.Conn, ro *xrecorder.H
 	wg := sync.WaitGroup{}
 	wg.Add(2)
 
+	udpSniffing := h.sniffing || h.sniffingUDP
+
 	go func() {
 		defer wg.Done()
 
 		buf := bufpool.Get(bufferSize)
 		defer bufpool.Put(buf)
 
-		copyPacketData(conn1, conn2, buf, h.sniffing, false, ro, timeout)
+		copyPacketData(conn1, conn2, buf, udpSniffing, false, ro, timeout)
 	}()
 	go func() {
 		defer wg.Done()
@@ -395,7 +567,7 @@ func (h *transportHandler) pipePacketData(conn1, conn2 net.Conn, ro *xrecorder.H
 		buf := bufpool.Get(bufferSize)
 		defer bufpool.Put(buf)
 
-		copyPacketData(conn2, conn1, buf, h.sniffing, true, ro, timeout)
+		copyPacketData(conn2, conn1, buf, udpSniffing, true, ro, timeout)
 	}()
 	wg.Wait()
 }
