@@ -140,6 +140,7 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 	}
 
 	var clientDgram []byte // saved for QUIC ServerHello sniff from upstream
+	var routeHost string
 
 	if h.md.sniffing {
 		if h.md.sniffingTimeout > 0 {
@@ -165,7 +166,12 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			sniffing.PopulateQUICClientHello(dgram, info, ro)
 
 			if info.ServerName != "" {
-				ro.Host = net.JoinHostPort(info.ServerName, "443")
+				port := "443"
+				if _, p, err := net.SplitHostPort(dstAddr.String()); err == nil && p != "" {
+					port = p
+				}
+				ro.Host = net.JoinHostPort(info.ServerName, port)
+				routeHost = ro.Host
 				log = log.WithFields(map[string]any{
 					"host":  ro.Host,
 					"proto": ro.Proto,
@@ -183,7 +189,11 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 	}
 
 	var buf bytes.Buffer
-	cc, err := h.options.Router.Dial(ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro), dstAddr.Network(), dstAddr.String())
+	dialCtx := ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro)
+	if routeHost != "" {
+		dialCtx = ictx.ContextWithRouteHost(dialCtx, routeHost)
+	}
+	cc, err := h.options.Router.Dial(dialCtx, dstAddr.Network(), dstAddr.String())
 	ro.Route = buf.String()
 	if err != nil {
 		log.Error(err)
