@@ -437,11 +437,24 @@ func (h *transportHandler) handleUDPConn(uc adapter.UDPConn) {
 		}
 	}
 
-	dialCtx := ictx.ContextWithRecorderObject(ctx, ro)
-	if routeHost != "" {
-		dialCtx = ictx.ContextWithRouteHost(dialCtx, routeHost)
+	dial := func(address string) (net.Conn, error) {
+		dialCtx := ictx.ContextWithRecorderObject(ctx, ro)
+		if routeHost != "" {
+			dialCtx = ictx.ContextWithRouteHost(dialCtx, routeHost)
+		}
+		var buf bytes.Buffer
+		cc, err := h.opts.Router.Dial(ictx.ContextWithBuffer(dialCtx, &buf), "udp", address)
+		ro.Route = buf.String()
+		return cc, err
 	}
-	cc, err := h.opts.Router.Dial(dialCtx, "udp", dstAddr.String())
+	dialAddr := dstAddr.String()
+	if routeHost != "" {
+		dialAddr = routeHost
+	}
+	cc, err := dial(dialAddr)
+	if err != nil && routeHost != "" && h.sniffingFallback {
+		cc, err = dial(dstAddr.String())
+	}
 	if err != nil {
 		log.Errorf("dial %s: %v", dstAddr.String(), err)
 		return

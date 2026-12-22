@@ -152,13 +152,17 @@ func (c *udpCapturedConn) SetReadDeadline(t time.Time) error {
 }
 
 type udpTestRouter struct {
-	calls []tungoDialCall
-	conn  net.Conn
+	calls     []tungoDialCall
+	conn      net.Conn
+	failFirst bool
 }
 
 func (r *udpTestRouter) Options() *chain.RouterOptions { return nil }
 func (r *udpTestRouter) Dial(ctx context.Context, _ string, addr string, _ ...chain.DialOption) (net.Conn, error) {
 	r.calls = append(r.calls, tungoDialCall{addr: addr, routeHost: ictx.RouteHostFromContext(ctx)})
+	if r.failFirst && len(r.calls) == 1 {
+		return nil, errTungoDial
+	}
 	if r.conn != nil {
 		return r.conn, nil
 	}
@@ -177,9 +181,9 @@ func udpTestID() *stack.TransportEndpointID {
 	}
 }
 
-// A QUIC Initial names the host a UDP flow must be routed by. The dial still
-// targets the destination IP, but the chain must see the sniffed host or a
-// hostname whitelist cannot select the hop for UDP/QUIC.
+// A QUIC Initial names the host a UDP flow must be routed by. The dial uses
+// the sniffed host so a relay-backed chain can decide by name at its far end
+// too, not only by the destination IP the packet happened to carry.
 func TestHandleUDPConnQUICSniffedHostIsRouteHost(t *testing.T) {
 	// QUIC v1 Initial carrying a TLS ClientHello with SNI example.com.
 	const packetHex = "cc00000001086f936b8de781045e0854deaa48651772be00407155a616bd1cd5c03b4dad3b8faf43694eb65083a311d645bfeac41cdf76fe5235c1ff5abee625d4008250be6ecf190fc486c522e94c1a28377e1e328a5ac8dccdaa3ac55d6af33f4480efa9e91b3663f396a1cba3a73382612009ba1774d9f64db73830fb8238dc1b272ab5adc7a175117b"
@@ -200,11 +204,48 @@ func TestHandleUDPConnQUICSniffedHostIsRouteHost(t *testing.T) {
 	if len(router.calls) != 1 {
 		t.Fatalf("got %d dials %v, want 1", len(router.calls), router.calls)
 	}
-	if router.calls[0].addr != "10.0.0.2:443" {
-		t.Fatalf("dial went to %q, want the destination IP", router.calls[0].addr)
+	if router.calls[0].addr != "example.com:443" {
+		t.Fatalf("dial went to %q, want the sniffed host", router.calls[0].addr)
 	}
 	if router.calls[0].routeHost != "example.com:443" {
 		t.Fatalf("dial routed by %q, want example.com:443", router.calls[0].routeHost)
+	}
+}
+
+// When dialing the sniffed host fails and sniffing.fallback is on, the handler
+// must retry the destination IP while still routing by the sniffed host.
+func TestHandleUDPConnQUICHostDialFallbackKeepsRouteHost(t *testing.T) {
+	// QUIC v1 Initial carrying a TLS ClientHello with SNI example.com.
+	const packetHex = "cc00000001086f936b8de781045e0854deaa48651772be00407155a616bd1cd5c03b4dad3b8faf43694eb65083a311d645bfeac41cdf76fe5235c1ff5abee625d4008250be6ecf190fc486c522e94c1a28377e1e328a5ac8dccdaa3ac55d6af33f4480efa9e91b3663f396a1cba3a73382612009ba1774d9f64db73830fb8238dc1b272ab5adc7a175117b"
+	dgram, err := hex.DecodeString(packetHex)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	upstream := &udpCapturedConn{}
+	router := &udpTestRouter{conn: upstream, failFirst: true}
+	h := &transportHandler{
+		sniffing:         true,
+		sniffingUDP:      true,
+		sniffingTimeout:  time.Second,
+		sniffingFallback: true,
+		udpTimeout:       100 * time.Millisecond,
+		opts:             &handler.Options{Router: router, Logger: xlogger.Nop(), Service: "test"},
+	}
+	conn := &fakeUDPConn{id: udpTestID(), incoming: [][]byte{dgram}}
+	h.handleUDPConn(conn)
+
+	if len(router.calls) != 2 {
+		t.Fatalf("got %d dials %v, want host then fallback IP", len(router.calls), router.calls)
+	}
+	if router.calls[0].addr != "example.com:443" {
+		t.Fatalf("first dial went to %q, want the sniffed host", router.calls[0].addr)
+	}
+	if router.calls[1].addr != "10.0.0.2:443" {
+		t.Fatalf("fallback dial went to %q, want the destination IP", router.calls[1].addr)
+	}
+	if router.calls[1].routeHost != "example.com:443" {
+		t.Fatalf("fallback dial routed by %q, want example.com:443", router.calls[1].routeHost)
 	}
 }
 
