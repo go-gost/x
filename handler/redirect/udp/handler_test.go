@@ -112,16 +112,18 @@ func TestHandler_QUICSniffedHostIsRouteHost(t *testing.T) {
 }
 
 type capturedConn struct {
-	mu      sync.Mutex
-	written bytes.Buffer
-	closed  bool
+	mu               sync.Mutex
+	written          [][]byte
+	readDeadlineSets int
+	closed           bool
 }
 
 func (c *capturedConn) Read([]byte) (int, error) { return 0, io.EOF }
 func (c *capturedConn) Write(b []byte) (int, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.written.Write(b)
+	c.written = append(c.written, append([]byte(nil), b...))
+	return len(b), nil
 }
 func (c *capturedConn) Close() error        { c.closed = true; return nil }
 func (c *capturedConn) LocalAddr() net.Addr { return stubAddr{network: "udp", addr: "192.0.2.1:40000"} }
@@ -129,7 +131,12 @@ func (c *capturedConn) RemoteAddr() net.Addr {
 	return stubAddr{network: "udp", addr: "203.0.113.9:443"}
 }
 func (c *capturedConn) SetDeadline(time.Time) error      { return nil }
-func (c *capturedConn) SetReadDeadline(time.Time) error  { return nil }
+func (c *capturedConn) SetReadDeadline(time.Time) error {
+	c.mu.Lock()
+	c.readDeadlineSets++
+	c.mu.Unlock()
+	return nil
+}
 func (c *capturedConn) SetWriteDeadline(time.Time) error { return nil }
 
 // A ClientHello may span multiple QUIC Initial datagrams. The handler must
@@ -171,8 +178,12 @@ func TestHandler_QUICMultiDatagramSniffAndReplay(t *testing.T) {
 	if len(router.routeHosts) != 1 || router.routeHosts[0] != "example.com:443" {
 		t.Fatalf("route hosts = %v, want [example.com:443]", router.routeHosts)
 	}
-	if got, want := upstream.written.Bytes(), append(append([]byte(nil), p1...), p2...); !bytes.Equal(got, want) {
-		t.Fatalf("upstream received %d bytes, want the two intact datagrams (%d bytes)", len(got), len(want))
+	if len(upstream.written) != 2 {
+		t.Fatalf("upstream received %d datagrams, want 2", len(upstream.written))
+	}
+	if !bytes.Equal(upstream.written[0], p1) || !bytes.Equal(upstream.written[1], p2) {
+		t.Fatalf("upstream datagrams were modified or reordered: got lens (%d, %d), want (%d, %d)",
+			len(upstream.written[0]), len(upstream.written[1]), len(p1), len(p2))
 	}
 }
 
@@ -201,5 +212,39 @@ func TestHandler_NoSniffedHostLeavesRouteHostEmpty(t *testing.T) {
 	}
 	if len(router.routeHosts) != 1 || router.routeHosts[0] != "" {
 		t.Fatalf("route hosts = %v, want [\"\"]", router.routeHosts)
+	}
+}
+
+// Non-QUIC UDP traffic must not enter the QUIC ServerHello sniffing block
+// (which would set a read deadline and stall waiting for an upstream reply
+// before piping).
+func TestHandler_NonQUICSkipsServerHelloSniff(t *testing.T) {
+	upstream := &capturedConn{}
+	router := &recordingRouter{conn: upstream}
+	h := NewHandler(
+		handler.RouterOption(router),
+		handler.LoggerOption(xlogger.NewLogger()),
+	)
+	if err := h.Init(mdata.NewMetadata(map[string]any{
+		"sniffing":         true,
+		"sniffing.timeout": "1s",
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	payload := []byte("not a quic initial")
+	conn := &stubConn{
+		local:  stubAddr{network: "udp", addr: "203.0.113.9:53"},
+		remote: stubAddr{network: "udp", addr: "192.0.2.10:50000"},
+		dgrams: [][]byte{payload},
+	}
+	if err := h.Handle(context.Background(), conn); err != nil {
+		t.Fatalf("Handle() error = %v", err)
+	}
+	if upstream.readDeadlineSets != 0 {
+		t.Fatalf("SetReadDeadline called %d times on upstream for non-QUIC UDP, want 0", upstream.readDeadlineSets)
+	}
+	if len(upstream.written) != 1 || !bytes.Equal(upstream.written[0], payload) {
+		t.Fatalf("upstream datagrams = %q, want [%q]", upstream.written, payload)
 	}
 }

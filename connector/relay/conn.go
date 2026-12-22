@@ -78,34 +78,35 @@ type udpConn struct {
 	net.Conn
 	wbuf     *bytes.Buffer
 	mu       sync.Mutex
+	rmu      sync.Mutex
 	respRead bool
 }
 
 func (c *udpConn) Read(b []byte) (n int, err error) {
-	c.mu.Lock()
-	needResp := false
-	if c.wbuf != nil && !c.respRead {
-		// The request header is normally flushed together with the first
-		// datagram in Write, but a caller may Read first (for example to
-		// sniff the server response). Send the buffered header first, or
-		// the peer has nothing to answer and readResponse blocks.
-		if c.wbuf.Len() > 0 {
-			if _, err = c.Conn.Write(c.wbuf.Bytes()); err != nil {
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+
+	if !c.respRead {
+		c.mu.Lock()
+		needResp := c.wbuf != nil
+		if needResp && c.wbuf.Len() > 0 {
+			// The request header is normally flushed together with the first
+			// datagram in Write, but a caller may Read first (for example to
+			// sniff the server response). Send the buffered header first, or
+			// the peer has nothing to answer and readResponse blocks.
+			if _, err = c.wbuf.WriteTo(c.Conn); err != nil {
 				c.mu.Unlock()
 				return
 			}
-			c.wbuf.Reset()
 		}
-		needResp = true
-	}
-	c.mu.Unlock()
-	if needResp {
-		if err = readResponse(c.Conn); err != nil {
-			return
-		}
-		c.mu.Lock()
-		c.respRead = true
 		c.mu.Unlock()
+
+		if needResp {
+			if err = readResponse(c.Conn); err != nil {
+				return
+			}
+		}
+		c.respRead = true
 	}
 
 	var bb [2]byte

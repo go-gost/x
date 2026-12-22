@@ -161,17 +161,22 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			return readErr
 		}
 		dgrams := [][]byte{dgram[:n]}
-		clientDgram = dgrams[0]
 
 		// A ClientHello can span more than one Initial datagram. Keep reading
 		// while the first datagram is a parsable QUIC Initial whose ClientHello
 		// is still incomplete, until it parses or the sniff deadline expires.
+		const defaultExtraSniffTimeout = 500 * time.Millisecond
 		var info *dissector.ClientHelloInfo
 		var sniffErr error
+		extraDeadlineSet := false
 		for {
 			info, sniffErr = quicdissector.SniffQUIC(copyDatagrams(dgrams)...)
 			if sniffErr == nil || errors.Is(sniffErr, quicdissector.ErrNotQUIC) || len(dgrams) >= maxSniffDatagrams {
 				break
+			}
+			if h.md.sniffingTimeout <= 0 && !extraDeadlineSet {
+				conn.SetReadDeadline(time.Now().Add(defaultExtraSniffTimeout))
+				extraDeadlineSet = true
 			}
 			dgram := make([]byte, 8192)
 			n, readErr := conn.Read(dgram)
@@ -182,12 +187,13 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 			dgrams = append(dgrams, dgram[:n])
 		}
 
-		if h.md.sniffingTimeout > 0 {
+		if h.md.sniffingTimeout > 0 || extraDeadlineSet {
 			conn.SetReadDeadline(time.Time{})
 		}
 		sniffedDgrams = dgrams
 
 		if sniffErr == nil {
+			clientDgram = dgrams[0]
 			sniffing.PopulateQUICClientHello(clientDgram, info, ro)
 
 			if info.ServerName != "" {
