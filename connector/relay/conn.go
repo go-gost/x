@@ -76,19 +76,37 @@ func (c *tcpConn) CloseWrite() error {
 
 type udpConn struct {
 	net.Conn
-	wbuf *bytes.Buffer
-	once sync.Once
-	mu   sync.Mutex
+	wbuf     *bytes.Buffer
+	mu       sync.Mutex
+	rmu      sync.Mutex
+	respRead bool
 }
 
 func (c *udpConn) Read(b []byte) (n int, err error) {
-	c.once.Do(func() {
-		if c.wbuf != nil {
-			err = readResponse(c.Conn)
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+
+	if !c.respRead {
+		c.mu.Lock()
+		needResp := c.wbuf != nil
+		if needResp && c.wbuf.Len() > 0 {
+			// The request header is normally flushed together with the first
+			// datagram in Write, but a caller may Read first (for example to
+			// sniff the server response). Send the buffered header first, or
+			// the peer has nothing to answer and readResponse blocks.
+			if _, err = c.wbuf.WriteTo(c.Conn); err != nil {
+				c.mu.Unlock()
+				return
+			}
 		}
-	})
-	if err != nil {
-		return
+		c.mu.Unlock()
+
+		if needResp {
+			if err = readResponse(c.Conn); err != nil {
+				return
+			}
+		}
+		c.respRead = true
 	}
 
 	var bb [2]byte

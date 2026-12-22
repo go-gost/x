@@ -37,6 +37,9 @@ func PopulateQUICClientHello(dgram []byte, info *dissector.ClientHelloInfo, ro *
 // from a parsed QUIC ServerHello. ro.TLS must already be set (typically by
 // PopulateQUICClientHello).
 func PopulateQUICServerHello(sh *dissector.ServerHelloInfo, ro *xrecorder.HandlerRecorderObject) {
+	if ro.TLS == nil {
+		return
+	}
 	ro.TLS.CipherSuite = tls_util.CipherSuite(sh.CipherSuite).String()
 	ro.TLS.Version = tls_util.Version(sh.Version).String()
 	ro.TLS.CompressionMethod = sh.CompressionMethod
