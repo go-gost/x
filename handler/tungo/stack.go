@@ -358,7 +358,7 @@ func (h *transportHandler) handleUDPConn(uc adapter.UDPConn) {
 	var sniffedDgrams [][]byte
 	var dnsRequest bool
 
-	if h.sniffing || h.sniffingUDP {
+	if h.sniffingUDP {
 		if h.sniffingTimeout > 0 {
 			conn.SetReadDeadline(time.Now().Add(h.sniffingTimeout))
 		}
@@ -551,7 +551,7 @@ func (h *transportHandler) pipePacketData(conn1, conn2 net.Conn, ro *xrecorder.H
 	wg := sync.WaitGroup{}
 	wg.Add(2)
 
-	udpSniffing := h.sniffing || h.sniffingUDP
+	udpSniffing := h.sniffingUDP
 
 	go func() {
 		defer wg.Done()
