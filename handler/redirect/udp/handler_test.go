@@ -130,7 +130,7 @@ func (c *capturedConn) LocalAddr() net.Addr { return stubAddr{network: "udp", ad
 func (c *capturedConn) RemoteAddr() net.Addr {
 	return stubAddr{network: "udp", addr: "203.0.113.9:443"}
 }
-func (c *capturedConn) SetDeadline(time.Time) error      { return nil }
+func (c *capturedConn) SetDeadline(time.Time) error { return nil }
 func (c *capturedConn) SetReadDeadline(time.Time) error {
 	c.mu.Lock()
 	c.readDeadlineSets++
@@ -246,5 +246,61 @@ func TestHandler_NonQUICSkipsServerHelloSniff(t *testing.T) {
 	}
 	if len(upstream.written) != 1 || !bytes.Equal(upstream.written[0], payload) {
 		t.Fatalf("upstream datagrams = %q, want [%q]", upstream.written, payload)
+	}
+}
+
+// A non-Initial QUIC long-header packet (or any parse failure that is not a
+// truncated ClientHello) has no second datagram to wait for. The handler must
+// stop sniffing at once instead of blocking for the sniff timeout.
+type delayedSecondReadConn struct {
+	stubConn
+	first       []byte
+	secondDelay time.Duration
+	secondReads int
+	firstServed bool
+}
+
+func (c *delayedSecondReadConn) Read(b []byte) (int, error) {
+	if !c.firstServed {
+		c.firstServed = true
+		return copy(b, c.first), nil
+	}
+	c.secondReads++
+	time.Sleep(c.secondDelay)
+	return 0, io.EOF
+}
+
+func TestHandler_StopsWaitingWhenDatagramIsNotAnIncompleteQUICInitial(t *testing.T) {
+	// QUIC v1 long header with type Handshake (bits 5-4 = 2): not an Initial.
+	handshake := []byte{0xe0, 0x00, 0x00, 0x00, 0x01, 0x04, 0x11, 0x22, 0x33, 0x44}
+	router := &recordingRouter{}
+	h := NewHandler(
+		handler.RouterOption(router),
+		handler.LoggerOption(xlogger.NewLogger()),
+	)
+	if err := h.Init(mdata.NewMetadata(map[string]any{
+		"sniffing":         true,
+		"sniffing.timeout": "1s",
+	})); err != nil {
+		t.Fatal(err)
+	}
+
+	conn := &delayedSecondReadConn{
+		stubConn: stubConn{
+			local:  stubAddr{network: "udp", addr: "203.0.113.9:443"},
+			remote: stubAddr{network: "udp", addr: "192.0.2.10:50000"},
+		},
+		first:       handshake,
+		secondDelay: 300 * time.Millisecond,
+	}
+	start := time.Now()
+	if err := h.Handle(context.Background(), conn); !errors.Is(err, errStubDial) {
+		t.Fatalf("Handle() error = %v, want %v", err, errStubDial)
+	}
+	if elapsed := time.Since(start); elapsed > 150*time.Millisecond {
+		t.Fatalf("Handle() waited %v for another datagram after a non-Initial packet", elapsed)
+	}
+	if conn.secondReads != 0 {
+		t.Fatalf("handler read %d more datagrams after a non-Initial packet, want 0", conn.secondReads)
 	}
 }

@@ -171,7 +171,9 @@ func (h *redirectHandler) Handle(ctx context.Context, conn net.Conn, opts ...han
 		extraDeadlineSet := false
 		for {
 			info, sniffErr = quicdissector.SniffQUIC(copyDatagrams(dgrams)...)
-			if sniffErr == nil || errors.Is(sniffErr, quicdissector.ErrNotQUIC) || len(dgrams) >= maxSniffDatagrams {
+			if sniffErr == nil ||
+				(!errors.Is(sniffErr, io.ErrUnexpectedEOF) && !errors.Is(sniffErr, io.EOF)) ||
+				len(dgrams) >= maxSniffDatagrams {
 				break
 			}
 			if h.md.sniffingTimeout <= 0 && !extraDeadlineSet {
