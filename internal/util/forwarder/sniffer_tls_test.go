@@ -1,6 +1,7 @@
 package forwarder
 
 import (
+	"bufio"
 	"context"
 	"crypto/rand"
 	"crypto/rsa"
@@ -27,26 +28,7 @@ func TestTerminateTLSReleasesSentBytes(t *testing.T) {
 	const bodySize = 32 << 20
 	const maxGrowth = 8 << 20
 
-	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
-	if err != nil {
-		t.Fatal(err)
-	}
-	ca := &x509.Certificate{
-		SerialNumber:          big.NewInt(1),
-		Subject:               pkix.Name{CommonName: "test ca"},
-		NotBefore:             time.Now().Add(-time.Hour),
-		NotAfter:              time.Now().Add(time.Hour),
-		IsCA:                  true,
-		BasicConstraintsValid: true,
-		KeyUsage:              x509.KeyUsageCertSign,
-	}
-	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if ca, err = x509.ParseCertificate(der); err != nil {
-		t.Fatal(err)
-	}
+	ca, caKey := newTestCA(t)
 
 	// The upstream sends the body, then keeps the response open until the test ends.
 	finish := make(chan struct{})
@@ -86,6 +68,76 @@ func TestTerminateTLSReleasesSentBytes(t *testing.T) {
 	if ro.TLS == nil || ro.TLS.ServerHello == "" {
 		t.Error("the server handshake record is missing")
 	}
+}
+
+// A request read from a terminated TLS connection without a port in its Host
+// goes to port 443: a bypass rule for port 80 must not refuse it.
+func TestTerminateTLSHTTP1UsesPort443(t *testing.T) {
+	ca, caKey := newTestCA(t)
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		io.WriteString(w, "from upstream")
+	}))
+	defer upstream.Close()
+
+	client, server := net.Pipe()
+	defer client.Close()
+	go func() {
+		defer server.Close()
+		(&Sniffer{Certificate: ca, PrivateKey: caKey, ReadTimeout: 10 * time.Second}).HandleTLS(context.Background(), server,
+			sniffing.WithNode(chain.NewNode("upstream", upstream.Listener.Addr().String())),
+			sniffing.WithBypass(newPolicyBypass("example.com:80")),
+			sniffing.WithRecorderObject(&xrecorder.HandlerRecorderObject{Host: "example.com"}),
+			sniffing.WithLog(xlogger.Nop()),
+		)
+	}()
+
+	resp, err := getThroughDecryptedTLS(t, client)
+	if err != nil {
+		t.Fatalf("the request was refused (a bypass rule for example.com:80 matched): %v", err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	if string(body) != "from upstream" {
+		t.Errorf("body = %q, want %q", body, "from upstream")
+	}
+}
+
+// getThroughDecryptedTLS sends one HTTP/1.1 request with Host example.com
+// through a TLS connection that the sniffer terminates.
+func getThroughDecryptedTLS(t *testing.T, client net.Conn) (*http.Response, error) {
+	t.Helper()
+	// No server name: the sniffer then skips the check of the upstream's test certificate.
+	conn := tls.Client(client, &tls.Config{InsecureSkipVerify: true, NextProtos: []string{"http/1.1"}})
+	conn.SetDeadline(time.Now().Add(10 * time.Second))
+	if _, err := io.WriteString(conn, "GET / HTTP/1.1\r\nHost: example.com\r\nConnection: close\r\n\r\n"); err != nil {
+		return nil, err
+	}
+	return http.ReadResponse(bufio.NewReader(conn), nil)
+}
+
+// newTestCA returns a CA that the sniffer signs its certificates with.
+func newTestCA(t *testing.T) (*x509.Certificate, *rsa.PrivateKey) {
+	t.Helper()
+	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ca := &x509.Certificate{
+		SerialNumber:          big.NewInt(1),
+		Subject:               pkix.Name{CommonName: "test ca"},
+		NotBefore:             time.Now().Add(-time.Hour),
+		NotAfter:              time.Now().Add(time.Hour),
+		IsCA:                  true,
+		BasicConstraintsValid: true,
+		KeyUsage:              x509.KeyUsageCertSign,
+	}
+	der, err := x509.CreateCertificate(rand.Reader, ca, ca, &caKey.PublicKey, caKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if ca, err = x509.ParseCertificate(der); err != nil {
+		t.Fatal(err)
+	}
+	return ca, caKey
 }
 
 // liveHeap returns the bytes in use after a full collection. Pools and finalizers need a second cycle.

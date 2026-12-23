@@ -106,7 +106,7 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, network string, conn net.Conn,
 		// for every request on the connection: a later request can name
 		// another host, can be answered from the cache without a dial, and
 		// can arrive after the bypass was reloaded.
-		if reqHost := normalizeHost(req.Host, "80"); reqHost != "" {
+		if reqHost := normalizeHost(req.Host, ho.DefaultHTTPPort()); reqHost != "" {
 			if reqHost != host {
 				log = log.WithFields(map[string]any{"host": reqHost})
 			}

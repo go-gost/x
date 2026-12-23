@@ -324,6 +324,7 @@ func (h *Sniffer) terminateTLS(ctx context.Context, conn, cc net.Conn, clientHel
 			return clientConn, nil
 		}),
 		sniffing.WithHTTPKeepalive(true),
+		sniffing.WithDecryptedTLS(true),
 		sniffing.WithNode(ho.Node),
 		sniffing.WithBypass(ho.Bypass),
 		sniffing.WithRecorderObject(ro),
