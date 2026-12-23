@@ -64,12 +64,14 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"errors"
 	"io"
 	"net"
 	"sync"
 	"time"
 
 	quicdissector "github.com/go-gost/quic-dissector"
+	dissector "github.com/go-gost/tls-dissector"
 
 	"github.com/go-gost/core/bypass"
 	"github.com/go-gost/core/handler"
@@ -219,7 +221,7 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
 	}
 
 	var proto string
-	var clientDgram []byte
+	var clientDgrams [][]byte
 
 	if h.md.sniffing {
 		if network == "tcp" {
@@ -245,28 +247,15 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
 				return sniffErr
 			}
 		} else {
-			// UDP QUIC ClientHello sniff.
-			if h.md.sniffingTimeout > 0 {
-				conn.SetReadDeadline(time.Now().Add(h.md.sniffingTimeout))
+			var info *dissector.ClientHelloInfo
+			clientDgrams, info, err = h.readQUICClientHello(conn)
+			if err != nil {
+				log.Debugf("udp sniff read: %v", err)
+				return err
 			}
-
-			dgram := make([]byte, h.md.bufferSize)
-			n, readErr := conn.Read(dgram)
-
-			if h.md.sniffingTimeout > 0 {
-				conn.SetReadDeadline(time.Time{})
-			}
-
-			if readErr != nil {
-				log.Debugf("udp sniff read: %v", readErr)
-				return readErr
-			}
-			dgram = dgram[:n]
-
-			if info, sniffErr := quicdissector.SniffQUIC(dgram); sniffErr == nil {
-				clientDgram = dgram
+			if info != nil {
 				proto = sniffing.ProtoQUIC
-				sniffing.PopulateQUICClientHello(dgram, info, ro)
+				sniffing.PopulateQUICClientHello(clientDgrams[0], info, ro)
 
 				if info.ServerName != "" {
 					ro.Host = net.JoinHostPort(info.ServerName, "443")
@@ -282,10 +271,57 @@ func (h *forwardHandler) Handle(ctx context.Context, conn net.Conn, opts ...hand
 					}
 				}
 			}
-
-			conn = xnet.NewReadWriteConn(io.MultiReader(bytes.NewReader(dgram), conn), conn, conn)
 		}
 	}
 
-	return h.handleRawForwarding(ctx, conn, ro, log, network, proto, clientDgram)
+	return h.handleRawForwarding(ctx, conn, ro, log, network, proto, clientDgrams)
+}
+
+const (
+	defaultQUICSniffTimeout = 500 * time.Millisecond
+	// quic-dissector checks this lower bound only for the first client datagram.
+	minQUICHeaderLen = 7
+)
+
+// readQUICClientHello retains every consumed datagram for replay, even if a
+// fragmented ClientHello never completes. Only a failed first read is fatal.
+func (h *forwardHandler) readQUICClientHello(conn net.Conn) ([][]byte, *dissector.ClientHelloInfo, error) {
+	const maxDatagrams = 8
+	var dgrams [][]byte
+	if h.md.sniffingTimeout > 0 {
+		conn.SetReadDeadline(time.Now().Add(h.md.sniffingTimeout))
+		defer conn.SetReadDeadline(time.Time{})
+	}
+	for len(dgrams) < maxDatagrams {
+		if len(dgrams) == 1 && h.md.sniffingTimeout <= 0 {
+			conn.SetReadDeadline(time.Now().Add(defaultQUICSniffTimeout))
+			defer conn.SetReadDeadline(time.Time{})
+		}
+		d := make([]byte, h.md.bufferSize)
+		n, err := conn.Read(d)
+		if err != nil && n == 0 {
+			if len(dgrams) == 0 {
+				return nil, nil, err
+			}
+			break
+		}
+		dgrams = append(dgrams, d[:n])
+		if n < minQUICHeaderLen {
+			break
+		}
+		// Header protection is removed in place. Each attempt needs fresh copies.
+		packets := make([][]byte, len(dgrams))
+		for i, dgram := range dgrams {
+			packets[i] = bytes.Clone(dgram)
+		}
+		info, sniffErr := quicdissector.SniffQUIC(packets...)
+		if sniffErr == nil {
+			return dgrams, info, nil
+		}
+		// Only a truncated TLS handshake warrants another read.
+		if err != nil || (!errors.Is(sniffErr, io.ErrUnexpectedEOF) && !errors.Is(sniffErr, io.EOF)) {
+			break
+		}
+	}
+	return dgrams, nil, nil
 }
