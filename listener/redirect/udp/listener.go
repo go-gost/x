@@ -2,6 +2,7 @@ package udp
 
 import (
 	"net"
+	"sync"
 
 	"github.com/go-gost/core/limiter"
 	"github.com/go-gost/core/listener"
@@ -19,10 +20,11 @@ func init() {
 }
 
 type redirectListener struct {
-	ln      *net.UDPConn
-	logger  logger.Logger
-	md      metadata
-	options listener.Options
+	ln       *net.UDPConn
+	logger   logger.Logger
+	md       metadata
+	options  listener.Options
+	acceptMu sync.Mutex
 }
 
 func NewListener(opts ...listener.Option) listener.Listener {
@@ -51,6 +53,11 @@ func (l *redirectListener) Init(md md.Metadata) (err error) {
 }
 
 func (l *redirectListener) Accept() (conn net.Conn, err error) {
+	// accept() may drain packets already queued on the shared listener for the
+	// same flow, so two Accept calls must not consume each other's packets.
+	l.acceptMu.Lock()
+	defer l.acceptMu.Unlock()
+
 	conn, err = l.accept()
 	if err != nil {
 		return
