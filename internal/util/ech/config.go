@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"errors"
+	"net"
 	"time"
 
 	"github.com/go-gost/core/logger"
@@ -91,6 +92,26 @@ func (c *Config) Active() bool {
 	return c != nil && c.client != nil
 }
 
+// ServerName prefers the TLS name (including the node default), then the
+// transport host and finally the dial address. Ports are not part of a DNS name.
+func ServerName(base *tls.Config, hosts ...string) string {
+	if base != nil && base.ServerName != "" {
+		return base.ServerName
+	}
+	for _, host := range hosts {
+		if host == "" {
+			continue
+		}
+		if h, _, err := net.SplitHostPort(host); err == nil {
+			host = h
+		}
+		if host != "" {
+			return host
+		}
+	}
+	return ""
+}
+
 // Apply returns a clone of base with the ECHConfigList for serverName
 // injected. When the lookup fails and Fallback is enabled it returns the plain
 // clone so the caller proceeds with a regular handshake. When ECH is disabled
@@ -108,6 +129,9 @@ func (c *Config) Apply(ctx context.Context, base *tls.Config, serverName string)
 		cfg = &tls.Config{}
 	}
 	cfg = cfg.Clone()
+	if cfg.ServerName == "" {
+		cfg.ServerName = serverName
+	}
 
 	list, err := c.client.ConfigList(ctx, serverName)
 	if err != nil {

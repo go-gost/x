@@ -13,6 +13,7 @@ import (
 	xctx "github.com/go-gost/x/ctx"
 	xnet "github.com/go-gost/x/internal/net"
 	"github.com/go-gost/x/internal/net/proxyproto"
+	"github.com/go-gost/x/internal/util/ech"
 	"github.com/go-gost/x/internal/util/mux"
 	ws_util "github.com/go-gost/x/internal/util/ws"
 	"github.com/go-gost/x/registry"
@@ -303,13 +304,10 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
 		},
 	}
 
+	serverName := ech.ServerName(d.options.TLSConfig, host, optAddr)
 	url := url.URL{Scheme: "ws", Host: host, Path: d.md.path}
 	if d.tlsEnabled {
 		url.Scheme = "wss"
-		serverName := ""
-		if d.options.TLSConfig != nil {
-			serverName = d.options.TLSConfig.ServerName
-		}
 		cfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
 		if err != nil {
 			return nil, err
@@ -324,10 +322,6 @@ func (d *mwsDialer) initSession(ctx context.Context, host string, conn net.Conn,
 	c, resp, err := dialer.DialContext(ctx, url.String(), d.md.header)
 	if err != nil {
 		if d.tlsEnabled {
-			serverName := ""
-			if d.options.TLSConfig != nil {
-				serverName = d.options.TLSConfig.ServerName
-			}
 			if rerr := d.md.ech.OnRejection(err, serverName); rerr != nil {
 				return nil, rerr
 			}

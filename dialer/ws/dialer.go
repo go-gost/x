@@ -11,6 +11,7 @@ import (
 	xctx "github.com/go-gost/x/ctx"
 	xnet "github.com/go-gost/x/internal/net"
 	"github.com/go-gost/x/internal/net/proxyproto"
+	"github.com/go-gost/x/internal/util/ech"
 	ws_util "github.com/go-gost/x/internal/util/ws"
 	"github.com/go-gost/x/registry"
 	"github.com/gorilla/websocket"
@@ -119,13 +120,10 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
 		},
 	}
 
+	serverName := ech.ServerName(d.options.TLSConfig, host, opts.Addr)
 	url := url.URL{Scheme: "ws", Host: host, Path: d.md.path}
 	if d.tlsEnabled {
 		url.Scheme = "wss"
-		serverName := ""
-		if d.options.TLSConfig != nil {
-			serverName = d.options.TLSConfig.ServerName
-		}
 		cfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
 		if err != nil {
 			conn.Close()
@@ -138,10 +136,6 @@ func (d *wsDialer) Handshake(ctx context.Context, conn net.Conn, options ...dial
 	if err != nil {
 		conn.Close()
 		if d.tlsEnabled {
-			serverName := ""
-			if d.options.TLSConfig != nil {
-				serverName = d.options.TLSConfig.ServerName
-			}
 			if rerr := d.md.ech.OnRejection(err, serverName); rerr != nil {
 				return nil, rerr
 			}

@@ -85,7 +85,7 @@ func NewConfigList(t testing.TB) ([]byte, tls.EncryptedClientHelloKey) {
 
 // NewDoHServer starts a DoH server answering HTTPS RRs with list. A nil list
 // yields an answer without ECH config, so lookups fail with "no ECH config".
-func NewDoHServer(t testing.TB, list []byte) *httptest.Server {
+func NewDoHServer(t testing.TB, list []byte, onQuery ...func(string)) *httptest.Server {
 	t.Helper()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		body, _ := io.ReadAll(r.Body)
@@ -93,6 +93,9 @@ func NewDoHServer(t testing.TB, list []byte) *httptest.Server {
 		if err := req.Unpack(body); err != nil {
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
+		}
+		for _, observe := range onQuery {
+			observe(req.Question[0].Name)
 		}
 		resp := new(dns.Msg)
 		resp.SetReply(&req)

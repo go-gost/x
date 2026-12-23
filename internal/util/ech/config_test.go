@@ -83,6 +83,16 @@ func TestConfig_Init_Disabled(t *testing.T) {
 	require.False(t, c.Active())
 }
 
+func TestServerName(t *testing.T) {
+	base := &tls.Config{ServerName: "cdn.example"}
+	require.Equal(t, "cdn.example", ServerName(base, "app.example", "node.example:443"))
+	require.Equal(t, "app.example", ServerName(nil, "app.example:8443", "node.example:443"))
+	require.Equal(t, "node.example", ServerName(&tls.Config{}, "", "node.example:443"))
+	require.Equal(t, "2001:db8::1", ServerName(nil, "[2001:db8::1]:443"))
+	require.Equal(t, "2001:db8::1", ServerName(nil, "2001:db8::1"))
+	require.Empty(t, ServerName(nil, "", ""))
+}
+
 func TestConfig_Apply_InjectsConfigList(t *testing.T) {
 	list := newTestECHConfigList(t)
 	c := newConfig(t, newECHConfigDoH(t, list), false)
@@ -92,6 +102,15 @@ func TestConfig_Apply_InjectsConfigList(t *testing.T) {
 	require.NoError(t, err)
 	require.Equal(t, list, got.EncryptedClientHelloConfigList)
 	require.Nil(t, base.EncryptedClientHelloConfigList, "base config must not be mutated")
+}
+
+func TestConfig_Apply_FillsEmptyServerNameOnClone(t *testing.T) {
+	c := newConfig(t, newECHConfigDoH(t, newTestECHConfigList(t)), false)
+	base := &tls.Config{}
+	got, err := c.Apply(t.Context(), base, "app.example")
+	require.NoError(t, err)
+	require.Equal(t, "app.example", got.ServerName)
+	require.Empty(t, base.ServerName)
 }
 
 func TestConfig_Apply_InsecureSkipVerifySetsRejectionVerify(t *testing.T) {

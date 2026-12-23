@@ -9,6 +9,7 @@ import (
 	"github.com/go-gost/core/dialer"
 	"github.com/go-gost/core/logger"
 	md "github.com/go-gost/core/metadata"
+	"github.com/go-gost/x/internal/util/ech"
 	quic_util "github.com/go-gost/x/internal/util/quic"
 	"github.com/go-gost/x/registry"
 	"github.com/quic-go/quic-go"
@@ -85,7 +86,8 @@ func (d *quicDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
 			pc = quic_util.CipherPacketConn(pc, d.md.cipherKey)
 		}
 
-		session, err = d.initSession(ctx, udpAddr, pc)
+		serverName := ech.ServerName(d.options.TLSConfig, options.Host, addr)
+		session, err = d.initSession(ctx, serverName, udpAddr, pc)
 		if err != nil {
 			d.logger.Error(err)
 			pc.Close()
@@ -111,7 +113,7 @@ func (d *quicDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
 	return
 }
 
-func (d *quicDialer) initSession(ctx context.Context, addr net.Addr, conn net.PacketConn) (*quicSession, error) {
+func (d *quicDialer) initSession(ctx context.Context, serverName string, addr net.Addr, conn net.PacketConn) (*quicSession, error) {
 	quicConfig := &quic.Config{
 		KeepAlivePeriod:      d.md.keepAlivePeriod,
 		HandshakeIdleTimeout: d.md.handshakeTimeout,
@@ -124,17 +126,7 @@ func (d *quicDialer) initSession(ctx context.Context, addr net.Addr, conn net.Pa
 		EnableDatagrams:    d.md.enableDatagram,
 	}
 
-	tlsCfg := d.options.TLSConfig
-	serverName := ""
-	if tlsCfg != nil {
-		serverName = tlsCfg.ServerName
-	}
-	if serverName == "" {
-		if h, _, err := net.SplitHostPort(addr.String()); err == nil {
-			serverName = h
-		}
-	}
-	tlsCfg, err := d.md.ech.Apply(ctx, tlsCfg, serverName)
+	tlsCfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
 	if err != nil {
 		return nil, err
 	}
