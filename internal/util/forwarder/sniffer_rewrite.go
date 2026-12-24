@@ -65,7 +65,14 @@ func rewriteRespBody(ctx context.Context, resp *http.Response, rewrites ...chain
 		return nil
 	}
 	resp.Body = rb
-	if !rb.streaming && rb.contentLength >= 0 {
+	if rb.streaming && resp.ContentLength >= 0 {
+		// SSE rewriting can change the length even for a buffered upstream.
+		resp.ContentLength = -1
+		resp.Header.Del("Content-Length")
+		if resp.ProtoAtLeast(1, 1) && resp.ProtoMajor == 1 {
+			resp.TransferEncoding = []string{"chunked"}
+		}
+	} else if !rb.streaming && rb.contentLength >= 0 {
 		resp.ContentLength = rb.contentLength
 		resp.TransferEncoding = nil
 		resp.Header.Del("Transfer-Encoding")
