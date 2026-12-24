@@ -2,6 +2,7 @@ package udp
 
 import (
 	"net"
+	"os"
 	"sync"
 	"time"
 
@@ -10,14 +11,23 @@ import (
 
 type redirConn struct {
 	net.Conn
+	readMu       sync.Mutex // Only one socket read owns the idle deadline.
 	mu           sync.Mutex
 	bufs         [][]byte
 	ttl          time.Duration
 	readDeadline time.Time
+	idleDeadline time.Time
 }
 
 func (c *redirConn) Read(b []byte) (n int, err error) {
+	c.readMu.Lock()
+	defer c.readMu.Unlock()
+
 	c.mu.Lock()
+	if !c.readDeadline.IsZero() && !time.Now().Before(c.readDeadline) {
+		c.mu.Unlock()
+		return 0, os.ErrDeadlineExceeded
+	}
 	if len(c.bufs) > 0 {
 		d := c.bufs[0]
 		c.bufs = c.bufs[1:]
@@ -26,29 +36,44 @@ func (c *redirConn) Read(b []byte) (n int, err error) {
 		bufpool.Put(d)
 		return n, nil
 	}
-	deadline := c.readDeadline
-	ttl := c.ttl
+	if c.ttl > 0 {
+		c.idleDeadline = time.Now().Add(c.ttl)
+	}
+	err = c.applyReadDeadlineLocked(c.readDeadline)
 	c.mu.Unlock()
-
-	if ttl > 0 {
-		idle := time.Now().Add(ttl)
-		if deadline.IsZero() || idle.Before(deadline) {
-			deadline = idle
-		}
+	if err == nil {
+		n, err = c.Conn.Read(b)
 	}
-	if err = c.Conn.SetReadDeadline(deadline); err != nil {
-		return 0, err
-	}
-	return c.Conn.Read(b)
+	c.mu.Lock()
+	c.idleDeadline = time.Time{}
+	c.mu.Unlock()
+	return n, err
 }
 
-// SetReadDeadline records the caller's deadline instead of forwarding it:
-// Read has to combine it with the flow TTL, otherwise its own idle timeout
-// would overwrite a shorter sniff timeout set by the handler.
+// Serialize socket deadline updates with Read's setup, but never hold mu
+// during the blocking read. Updating the caller deadline must not restart TTL.
+func (c *redirConn) applyReadDeadlineLocked(t time.Time) error {
+	if idle := c.idleDeadline; !idle.IsZero() && (t.IsZero() || idle.Before(t)) {
+		t = idle
+	}
+	return c.Conn.SetReadDeadline(t)
+}
+
+// Keep the read side in sync when callers set or clear both deadlines.
+func (c *redirConn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
+}
+
 func (c *redirConn) SetReadDeadline(t time.Time) error {
 	c.mu.Lock()
+	defer c.mu.Unlock()
+	if err := c.applyReadDeadlineLocked(t); err != nil {
+		return err
+	}
 	c.readDeadline = t
-	c.mu.Unlock()
 	return nil
 }
 
