@@ -13,6 +13,7 @@ import (
 	xctx "github.com/go-gost/x/ctx"
 	xnet "github.com/go-gost/x/internal/net"
 	"github.com/go-gost/x/internal/net/proxyproto"
+	"github.com/go-gost/x/internal/util/ech"
 	"github.com/go-gost/x/internal/util/mux"
 	"github.com/go-gost/x/registry"
 )
@@ -197,7 +198,7 @@ func (d *mtlsDialer) sessionForHandshake(ctx context.Context, addr string, conn 
 			conn.SetDeadline(time.Now().Add(d.md.handshakeTimeout))
 			defer conn.SetDeadline(time.Time{})
 		}
-		s, err := d.initSession(ctx, conn)
+		s, err := d.initSession(ctx, addr, conn)
 		if err != nil {
 			d.logger.Error(err)
 			conn.Close()
@@ -267,11 +268,8 @@ func (d *mtlsDialer) dropSession(addr string, session *muxSession) {
 	}
 }
 
-func (d *mtlsDialer) initSession(ctx context.Context, conn net.Conn) (*muxSession, error) {
-	serverName := ""
-	if d.options.TLSConfig != nil {
-		serverName = d.options.TLSConfig.ServerName
-	}
+func (d *mtlsDialer) initSession(ctx context.Context, addr string, conn net.Conn) (*muxSession, error) {
+	serverName := ech.ServerName(d.options.TLSConfig, addr)
 	cfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
 	if err != nil {
 		return nil, err

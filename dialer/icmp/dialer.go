@@ -11,6 +11,7 @@ import (
 	"github.com/go-gost/core/dialer"
 	"github.com/go-gost/core/logger"
 	md "github.com/go-gost/core/metadata"
+	"github.com/go-gost/x/internal/util/ech"
 	icmp_pkg "github.com/go-gost/x/internal/util/icmp"
 	"github.com/go-gost/x/registry"
 	"github.com/quic-go/quic-go"
@@ -104,7 +105,8 @@ func (d *icmpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
 		}
 		pc = icmp_pkg.ClientConn(d.ip6, pc, id)
 
-		session, err = d.initSession(ctx, raddr, pc)
+		serverName := ech.ServerName(d.options.TLSConfig, options.Host, addr)
+		session, err = d.initSession(ctx, serverName, raddr, pc)
 		if err != nil {
 			d.logger.Error(err)
 			pc.Close()
@@ -130,7 +132,7 @@ func (d *icmpDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
 	return
 }
 
-func (d *icmpDialer) initSession(ctx context.Context, addr net.Addr, conn net.PacketConn) (*quicSession, error) {
+func (d *icmpDialer) initSession(ctx context.Context, serverName string, addr net.Addr, conn net.PacketConn) (*quicSession, error) {
 	quicConfig := &quic.Config{
 		KeepAlivePeriod:      d.md.keepAlivePeriod,
 		HandshakeIdleTimeout: d.md.handshakeTimeout,
@@ -141,17 +143,7 @@ func (d *icmpDialer) initSession(ctx context.Context, addr net.Addr, conn net.Pa
 		},
 	}
 
-	tlsCfg := d.options.TLSConfig
-	serverName := ""
-	if tlsCfg != nil {
-		serverName = tlsCfg.ServerName
-	}
-	if serverName == "" {
-		if h, _, err := net.SplitHostPort(addr.String()); err == nil {
-			serverName = h
-		}
-	}
-	tlsCfg, err := d.md.ech.Apply(ctx, tlsCfg, serverName)
+	tlsCfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
 	if err != nil {
 		return nil, err
 	}

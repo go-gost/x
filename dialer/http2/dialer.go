@@ -15,6 +15,7 @@ import (
 	net_dialer "github.com/go-gost/x/internal/net/dialer"
 	"github.com/go-gost/x/internal/net/httptunnel"
 	"github.com/go-gost/x/internal/net/proxyproto"
+	"github.com/go-gost/x/internal/util/ech"
 	mdx "github.com/go-gost/x/metadata"
 	"github.com/go-gost/x/registry"
 )
@@ -74,17 +75,7 @@ func (d *http2Dialer) Dial(ctx context.Context, address string, opts ...dialer.D
 			opt(&options)
 		}
 
-		serverName := ""
-		if d.options.TLSConfig != nil {
-			serverName = d.options.TLSConfig.ServerName
-		}
-		if serverName == "" {
-			if h, _, err := net.SplitHostPort(address); err == nil {
-				serverName = h
-			} else {
-				serverName = address
-			}
-		}
+		serverName := ech.ServerName(d.options.TLSConfig, options.Host, address)
 		tlsCfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
 		if err != nil {
 			return nil, err

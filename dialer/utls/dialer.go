@@ -13,6 +13,7 @@ import (
 	xctx "github.com/go-gost/x/ctx"
 	xnet "github.com/go-gost/x/internal/net"
 	"github.com/go-gost/x/internal/net/proxyproto"
+	"github.com/go-gost/x/internal/util/ech"
 	"github.com/go-gost/x/registry"
 	utls "github.com/refraction-networking/utls"
 )
@@ -82,10 +83,11 @@ func (d *utlsDialer) Handshake(ctx context.Context, conn net.Conn, options ...di
 		defer conn.SetDeadline(time.Time{})
 	}
 
-	serverName := ""
-	if d.options.TLSConfig != nil {
-		serverName = d.options.TLSConfig.ServerName
+	var opts dialer.HandshakeOptions
+	for _, option := range options {
+		option(&opts)
 	}
+	serverName := ech.ServerName(d.options.TLSConfig, opts.Addr)
 	cfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
 	if err != nil {
 		conn.Close()

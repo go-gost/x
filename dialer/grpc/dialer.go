@@ -10,6 +10,7 @@ import (
 	xctx "github.com/go-gost/x/ctx"
 	xnet "github.com/go-gost/x/internal/net"
 	"github.com/go-gost/x/internal/net/proxyproto"
+	"github.com/go-gost/x/internal/util/ech"
 	pb "github.com/go-gost/x/internal/util/grpc/proto"
 	"github.com/go-gost/x/registry"
 	"google.golang.org/grpc"
@@ -23,8 +24,13 @@ func init() {
 	registry.DialerRegistry().Register("grpc", NewDialer)
 }
 
+type grpcClient struct {
+	cc         *grpc.ClientConn
+	serverName string
+}
+
 type grpcDialer struct {
-	clients     map[string]pb.GostTunelClientX
+	clients     map[string]grpcClient
 	clientMutex sync.Mutex
 	md          metadata
 	options     dialer.Options
@@ -37,7 +43,7 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
 	}
 
 	return &grpcDialer{
-		clients: make(map[string]pb.GostTunelClientX),
+		clients: make(map[string]grpcClient),
 		options: options,
 	}
 }
@@ -61,8 +67,8 @@ func (d *grpcDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
 	d.clientMutex.Lock()
 	defer d.clientMutex.Unlock()
 
-	client, ok := d.clients[addr]
-	if !ok {
+	client, cached := d.clients[addr]
+	if !cached {
 		var options dialer.DialOptions
 		for _, opt := range opts {
 			opt(&options)
@@ -102,25 +108,29 @@ func (d *grpcDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
 
 				return conn, nil
 			}),
-			grpc.WithAuthority(host),
 			grpc.WithConnectParams(grpc.ConnectParams{
 				Backoff:           backoff.DefaultConfig,
 				MinConnectTimeout: d.md.minConnectTimeout,
 			}),
 		}
 		if !d.md.insecure {
-			serverName := host
-			if h, _, err := net.SplitHostPort(host); err == nil {
-				serverName = h
-			}
-			tlsCfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
+			client.serverName = ech.ServerName(d.options.TLSConfig, host, addr)
+			tlsCfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, client.serverName)
 			if err != nil {
 				return nil, err
 			}
 			grpcOpts = append(grpcOpts, grpc.WithTransportCredentials(credentials.NewTLS(tlsCfg)))
+			if d.md.ech.Active() && host != "" && host != client.serverName {
+				// gRPC requires the channel authority to match TLS. Keep the
+				// configured RPC authority, which gRPC checks against the peer cert.
+				grpcOpts = append(grpcOpts, grpc.WithDefaultCallOptions(grpc.CallAuthority(host)))
+				host = client.serverName
+			}
 		} else {
 			grpcOpts = append(grpcOpts, grpc.WithTransportCredentials(insecure.NewCredentials()))
 		}
+
+		grpcOpts = append(grpcOpts, grpc.WithAuthority(host))
 
 		if d.md.keepalive {
 			grpcOpts = append(grpcOpts, grpc.WithKeepaliveParams(keepalive.ClientParameters{
@@ -135,23 +145,19 @@ func (d *grpcDialer) Dial(ctx context.Context, addr string, opts ...dialer.DialO
 			d.options.Logger.Error(err)
 			return nil, err
 		}
-		client = pb.NewGostTunelClientX(cc)
+		client.cc = cc
 		d.clients[addr] = client
 	}
 
 	ctx2, cancel := context.WithCancel(context.Background())
-	cli, err := client.TunnelX(ctx2, d.md.path)
+	cli, err := pb.NewGostTunelClientX(client.cc).TunnelX(ctx2, d.md.path)
 	if err != nil {
 		cancel()
 		if !d.md.insecure {
-			sn := addr
-			if h, _, err2 := net.SplitHostPort(addr); err2 == nil {
-				sn = h
-			}
-			if d.options.TLSConfig != nil && d.options.TLSConfig.ServerName != "" {
-				sn = d.options.TLSConfig.ServerName
-			}
-			if rerr := d.md.ech.OnDialError(ctx, err, sn); rerr != nil {
+			if rerr := d.md.ech.OnDialError(ctx, err, client.serverName); rerr != nil {
+				if !cached { // A reused channel may still carry other tunnels.
+					client.cc.Close()
+				}
 				delete(d.clients, addr)
 				return nil, rerr
 			}

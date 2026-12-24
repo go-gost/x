@@ -17,6 +17,7 @@ import (
 	xctx "github.com/go-gost/x/ctx"
 	"github.com/go-gost/x/internal/net/httptunnel"
 	"github.com/go-gost/x/internal/net/proxyproto"
+	"github.com/go-gost/x/internal/util/ech"
 	"github.com/go-gost/x/registry"
 	"golang.org/x/net/http2"
 )
@@ -26,8 +27,13 @@ func init() {
 	registry.DialerRegistry().Register("h2c", NewDialer)
 }
 
+type h2Client struct {
+	*http.Client
+	serverName string
+}
+
 type h2Dialer struct {
-	clients     map[string]*http.Client
+	clients     map[string]h2Client
 	clientMutex sync.Mutex
 	h2c         bool
 	logger      logger.Logger
@@ -43,7 +49,7 @@ func NewDialer(opts ...dialer.Option) dialer.Dialer {
 
 	return &h2Dialer{
 		h2c:     true,
-		clients: make(map[string]*http.Client),
+		clients: make(map[string]h2Client),
 		logger:  options.Logger,
 		options: options,
 	}
@@ -56,7 +62,7 @@ func NewTLSDialer(opts ...dialer.Option) dialer.Dialer {
 	}
 
 	return &h2Dialer{
-		clients: make(map[string]*http.Client),
+		clients: make(map[string]h2Client),
 		logger:  options.Logger,
 		options: options,
 	}
@@ -94,7 +100,7 @@ func (d *h2Dialer) Dial(ctx context.Context, address string, opts ...dialer.Dial
 			opt(options)
 		}
 
-		client = &http.Client{
+		client.Client = &http.Client{
 			// A tunnel request carries its data in its body, so a followed
 			// redirect would return a connection with a dead write side.
 			// Report the redirect as a failed attempt instead.
@@ -119,15 +125,8 @@ func (d *h2Dialer) Dial(ctx context.Context, address string, opts ...dialer.Dial
 				},
 			}
 		} else {
-			serverName := d.md.host
-			if serverName == "" {
-				if h, _, err := net.SplitHostPort(address); err == nil {
-					serverName = h
-				} else {
-					serverName = address
-				}
-			}
-			tlsCfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, serverName)
+			client.serverName = ech.ServerName(d.options.TLSConfig, d.md.host, options.Host, address)
+			tlsCfg, err := d.md.ech.Apply(ctx, d.options.TLSConfig, client.serverName)
 			if err != nil {
 				d.clientMutex.Unlock()
 				return nil, err
@@ -201,15 +200,7 @@ func (d *h2Dialer) Dial(ctx context.Context, address string, opts ...dialer.Dial
 	if err != nil {
 		body.CloseWithError(err)
 		if !d.h2c {
-			serverName := d.md.host
-			if serverName == "" {
-				if h, _, err2 := net.SplitHostPort(address); err2 == nil {
-					serverName = h
-				} else {
-					serverName = address
-				}
-			}
-			if rerr := d.md.ech.OnDialError(ctx, err, serverName); rerr != nil {
+			if rerr := d.md.ech.OnDialError(ctx, err, client.serverName); rerr != nil {
 				d.clientMutex.Lock()
 				delete(d.clients, address)
 				d.clientMutex.Unlock()

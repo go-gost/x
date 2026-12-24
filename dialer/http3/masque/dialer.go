@@ -8,6 +8,7 @@ import (
 
 	"github.com/go-gost/core/dialer"
 	md "github.com/go-gost/core/metadata"
+	"github.com/go-gost/x/internal/util/ech"
 	"github.com/go-gost/x/registry"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
@@ -93,10 +94,7 @@ func (d *masqueDialer) Dial(ctx context.Context, addr string, opts ...dialer.Dia
 		if tlsCfg == nil {
 			tlsCfg = &tls.Config{}
 		}
-		serverName := tlsCfg.ServerName
-		if serverName == "" {
-			serverName = host
-		}
+		serverName := ech.ServerName(tlsCfg, host, addr)
 		tlsCfg, err := d.md.ech.Apply(ctx, tlsCfg, serverName)
 		if err != nil {
 			return nil, err
@@ -139,14 +137,8 @@ func (d *masqueDialer) Dial(ctx context.Context, addr string, opts ...dialer.Dia
 		d.options.Logger.Error(err)
 		client.Close()
 		delete(d.clients, addr)
-		sn := addr
-		if h, _, err2 := net.SplitHostPort(addr); err2 == nil {
-			sn = h
-		}
-		if d.options.TLSConfig != nil && d.options.TLSConfig.ServerName != "" {
-			sn = d.options.TLSConfig.ServerName
-		}
-		if rerr := d.md.ech.OnDialError(ctx, err, sn); rerr != nil {
+		serverName := ech.ServerName(d.options.TLSConfig, client.host, addr)
+		if rerr := d.md.ech.OnDialError(ctx, err, serverName); rerr != nil {
 			delete(d.clients, addr)
 			return nil, rerr
 		}
