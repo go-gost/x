@@ -3,12 +3,14 @@ package udp
 import (
 	"errors"
 	"net"
+	"os"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/go-gost/core/common/bufpool"
 	"github.com/go-gost/core/logger"
+	"github.com/pion/transport/v5/deadline"
 )
 
 // ListenConfig configures a UDP-to-TCP-stream listener.
@@ -173,6 +175,7 @@ func (ln *listener) getConn(raddr net.Addr) *conn {
 // conn is a server side connection for UDP client peer, it implements net.Conn and net.PacketConn.
 type conn struct {
 	net.PacketConn
+	readTimer  *deadline.Deadline
 	localAddr  net.Addr
 	remoteAddr net.Addr
 	rc         chan []byte // data receive queue
@@ -185,6 +188,7 @@ type conn struct {
 func newConn(c net.PacketConn, laddr, remoteAddr net.Addr, queueSize int, keepalive bool) *conn {
 	return &conn{
 		PacketConn: c,
+		readTimer:  deadline.New(),
 		localAddr:  laddr,
 		remoteAddr: remoteAddr,
 		rc:         make(chan []byte, queueSize),
@@ -193,8 +197,17 @@ func newConn(c net.PacketConn, laddr, remoteAddr net.Addr, queueSize int, keepal
 	}
 }
 
+// Reads wait on the peer queue. A deadline on the shared PacketConn would
+// stop the listener for every peer without waking the blocked queue reader.
+func (c *conn) SetReadDeadline(t time.Time) error {
+	c.readTimer.Set(t)
+	return nil
+}
+
 func (c *conn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	select {
+	case <-c.readTimer.Done():
+		return 0, nil, os.ErrDeadlineExceeded
 	case bb := <-c.rc:
 		n = copy(b, bb)
 		c.SetIdle(false)

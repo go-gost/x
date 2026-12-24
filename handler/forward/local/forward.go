@@ -3,7 +3,6 @@ package local
 import (
 	"bytes"
 	"context"
-	"io"
 	"net"
 	"time"
 
@@ -146,38 +145,39 @@ func (h *forwardHandler) dialTarget(ctx context.Context, conn net.Conn, ro *xrec
 // handleRawForwarding performs node selection, dials the target through the
 // router, and pipes the raw connection. It is used when sniffing is disabled
 // or the protocol was not HTTP/TLS.
-// When proto is "quic" and clientDgram is set, the first upstream datagram is
-// intercepted to parse the TLS ServerHello, then threaded back via
-// io.MultiReader before the pipe.
-func (h *forwardHandler) handleRawForwarding(ctx context.Context, conn net.Conn, ro *xrecorder.HandlerRecorderObject, log logger.Logger, network, proto string, clientDgram []byte) error {
+// Send sniffed datagrams before waiting for a QUIC ServerHello.
+func (h *forwardHandler) handleRawForwarding(ctx context.Context, conn net.Conn, ro *xrecorder.HandlerRecorderObject, log logger.Logger, network, proto string, clientDgrams [][]byte) error {
 	dr, err := h.dialTarget(ctx, conn, ro, log, network, proto)
 	if err != nil {
 		return err
 	}
 	defer dr.cc.Close()
 
-	// QUIC ServerHello sniff from upstream response.
-	if proto == sniffing.ProtoQUIC && ro.TLS != nil {
-		if h.md.sniffingTimeout > 0 {
-			dr.cc.SetReadDeadline(time.Now().Add(h.md.sniffingTimeout))
+	for _, d := range clientDgrams {
+		if _, err := dr.cc.Write(d); err != nil {
+			return err
 		}
+	}
 
+	if proto == sniffing.ProtoQUIC && len(clientDgrams) > 0 {
+		timeout := h.md.sniffingTimeout
+		if timeout <= 0 {
+			timeout = defaultQUICSniffTimeout
+		}
+		dr.cc.SetReadDeadline(time.Now().Add(timeout))
 		sdgram := make([]byte, h.md.bufferSize)
 		n, readErr := dr.cc.Read(sdgram)
-
-		if h.md.sniffingTimeout > 0 {
-			dr.cc.SetReadDeadline(time.Time{})
-		}
+		dr.cc.SetReadDeadline(time.Time{})
 
 		if readErr != nil {
 			dr.log.Debugf("udp server sniff read: %v", readErr)
 		}
 		if n > 0 {
 			sdgram = sdgram[:n]
-			if sh, shErr := quicdissector.SniffQUICServerHello(clientDgram, sdgram); shErr == nil {
-				sniffing.PopulateQUICServerHello(sh, ro)
+			recordQUICServerHello(clientDgrams[0], sdgram, ro)
+			if _, err := conn.Write(sdgram); err != nil {
+				return err
 			}
-			dr.cc = xnet.NewReadWriteConn(io.MultiReader(bytes.NewReader(sdgram), dr.cc), dr.cc, dr.cc)
 		}
 	}
 
@@ -211,7 +211,7 @@ func (h *forwardHandler) handleRawDatagram(ctx context.Context, conn net.Conn, r
 	clientDgram := bufp[:n]
 
 	if h.md.sniffing {
-		if info, sniffErr := quicdissector.SniffQUIC(clientDgram); sniffErr == nil {
+		if info, sniffErr := quicdissector.SniffQUIC(bytes.Clone(clientDgram)); sniffErr == nil {
 			sniffing.PopulateQUICClientHello(clientDgram, info, ro)
 
 			if info.ServerName != "" {
@@ -249,6 +249,10 @@ func (h *forwardHandler) handleRawDatagram(ctx context.Context, conn net.Conn, r
 		log.Debugf("set read deadline: %v", err)
 		return err
 	}
+	// Preserve the original client DCID for ServerHello parsing.
+	if ro.Proto == sniffing.ProtoQUIC {
+		bufp = make([]byte, h.md.bufferSize)
+	}
 	n, err = dr.cc.Read(bufp)
 	if err != nil {
 		log.Debugf("outbound read: %v", err)
@@ -259,9 +263,7 @@ func (h *forwardHandler) handleRawDatagram(ctx context.Context, conn net.Conn, r
 	respDgram := bufp[:n]
 
 	if ro.Proto == sniffing.ProtoQUIC {
-		if sh, shErr := quicdissector.SniffQUICServerHello(clientDgram, respDgram); shErr == nil {
-			sniffing.PopulateQUICServerHello(sh, ro)
-		}
+		recordQUICServerHello(clientDgram, respDgram, ro)
 	}
 
 	if _, err := conn.Write(respDgram); err != nil {
@@ -274,4 +276,14 @@ func (h *forwardHandler) handleRawDatagram(ctx context.Context, conn net.Conn, r
 	}).Infof("%s >-< %s", conn.RemoteAddr(), dr.target.Addr)
 
 	return nil
+}
+
+func recordQUICServerHello(client, server []byte, ro *xrecorder.HandlerRecorderObject) {
+	if len(server) < minQUICHeaderLen {
+		return
+	}
+	// The dissector reads the client DCID but modifies the server header.
+	if sh, err := quicdissector.SniffQUICServerHello(client, bytes.Clone(server)); err == nil {
+		sniffing.PopulateQUICServerHello(sh, ro)
+	}
 }
