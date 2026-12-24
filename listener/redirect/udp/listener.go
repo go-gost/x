@@ -2,7 +2,9 @@ package udp
 
 import (
 	"net"
+	"sync"
 
+	"github.com/go-gost/core/common/bufpool"
 	"github.com/go-gost/core/limiter"
 	"github.com/go-gost/core/listener"
 	"github.com/go-gost/core/logger"
@@ -18,11 +20,18 @@ func init() {
 	registry.ListenerRegistry().Register("redu", NewListener)
 }
 
+type queuedDatagram struct {
+	data     []byte
+	src, dst *net.UDPAddr
+}
+
 type redirectListener struct {
-	ln      *net.UDPConn
-	logger  logger.Logger
-	md      metadata
-	options listener.Options
+	ln       *net.UDPConn
+	logger   logger.Logger
+	md       metadata
+	options  listener.Options
+	acceptMu sync.Mutex
+	pending  []queuedDatagram // guarded by acceptMu
 }
 
 func NewListener(opts ...listener.Option) listener.Listener {
@@ -51,6 +60,11 @@ func (l *redirectListener) Init(md md.Metadata) (err error) {
 }
 
 func (l *redirectListener) Accept() (conn net.Conn, err error) {
+	// accept() may drain packets already queued on the shared listener for the
+	// same flow, so two Accept calls must not consume each other's packets.
+	l.acceptMu.Lock()
+	defer l.acceptMu.Unlock()
+
 	conn, err = l.accept()
 	if err != nil {
 		return
@@ -75,5 +89,12 @@ func (l *redirectListener) Addr() net.Addr {
 }
 
 func (l *redirectListener) Close() error {
-	return l.ln.Close()
+	err := l.ln.Close() // Wake a blocked Accept before taking acceptMu.
+	l.acceptMu.Lock()
+	defer l.acceptMu.Unlock()
+	for _, d := range l.pending {
+		bufpool.Put(d.data)
+	}
+	l.pending = nil
+	return err
 }
