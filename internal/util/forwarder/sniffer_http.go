@@ -126,6 +126,11 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, conn net.Conn, opts ...HandleO
 		// it misses a request answered from the cache and a request that
 		// arrives after the bypass was reloaded.
 		if reqHost := normalizeHost(req.Host, ho.DefaultHTTPPort()); reqHost != "" {
+			// MITM already selected its node during the TLS handshake.
+			// Record the request authority even on a cache hit or a reused connection.
+			if ho.DecryptedTLS {
+				ro.Host = reqHost
+			}
 			if err := ho.CheckBypass(ctx, "tcp", reqHost,
 				bypass.WithPathOption(req.RequestURI)); err != nil {
 				if cc != nil {
