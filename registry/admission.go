@@ -4,7 +4,17 @@ import (
 	"context"
 
 	"github.com/go-gost/core/admission"
+	reg "github.com/go-gost/core/registry"
+	xadmission "github.com/go-gost/x/admission"
 )
+
+var admissionChecks registry[xadmission.Check]
+
+// AdmissionCheckRegistry holds checks registered by the embedding program.
+// It starts empty and is independent of config reloads and the REST API.
+func AdmissionCheckRegistry() reg.Registry[xadmission.Check] {
+	return &admissionChecks
+}
 
 // admissionRegistry implements a hot-reload-safe registry for admission.Admission.
 // The Get method returns a wrapper that looks up the current value on every call.
