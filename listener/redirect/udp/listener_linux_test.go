@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/go-gost/core/common/bufpool"
 	"golang.org/x/sys/unix"
 )
 
@@ -72,43 +73,19 @@ func TestDrainQueuedDatagramsForSameFlow(t *testing.T) {
 		}
 	}
 
-	buf := make([]byte, 64)
-	n, raddr, _, err := readFromUDP(server, buf)
-	if err != nil {
-		t.Fatalf("read next flow: %v", err)
+	for _, b := range got {
+		bufpool.Put(b)
 	}
-	if got := string(buf[:n]); got != "other" {
-		t.Fatalf("next queued datagram = %q, want other", got)
-	}
-	if !sameUDPAddr(raddr, client2.LocalAddr().(*net.UDPAddr)) {
-		t.Fatalf("next queued datagram source = %v, want %v", raddr, client2.LocalAddr())
-	}
-}
-
-func TestDrainQueuedStopsAtOtherFlow(t *testing.T) {
-	server := listenOriginalDstUDP(t)
-	l := &redirectListener{ln: server, md: metadata{readBufferSize: 4096}}
-	client1 := udpClient(t)
-	client2 := udpClient(t)
-	dst := server.LocalAddr().(*net.UDPAddr)
-
-	if _, err := client2.WriteToUDP([]byte("other"), dst); err != nil {
+	if err := server.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := client1.WriteToUDP([]byte("mine"), dst); err != nil {
+	next, err := l.nextDatagram()
+	if err != nil {
 		t.Fatal(err)
 	}
-
-	if got := l.drainQueued(client1.LocalAddr().(*net.UDPAddr), dst); len(got) != 0 {
-		t.Fatalf("drainQueued() = %d datagrams, want none (head belongs to another flow)", len(got))
-	}
-	buf := make([]byte, 64)
-	n, _, _, err := readFromUDP(server, buf)
-	if err != nil {
-		t.Fatalf("read other flow: %v", err)
-	}
-	if got := string(buf[:n]); got != "other" {
-		t.Fatalf("queued datagram = %q, want other", got)
+	defer bufpool.Put(next.data)
+	if string(next.data) != "other" || !sameUDPAddr(next.src, client2.LocalAddr().(*net.UDPAddr)) || !sameUDPAddr(next.dst, dst) {
+		t.Fatalf("next datagram = %+v, want other from %v to %v", next, client2.LocalAddr(), dst)
 	}
 }
 
@@ -122,5 +99,42 @@ func TestDrainQueuedReturnsWhenEmpty(t *testing.T) {
 	}
 	if elapsed := time.Since(start); elapsed > 100*time.Millisecond {
 		t.Fatalf("drainQueued() blocked for %v on an empty socket", elapsed)
+	}
+}
+
+// Simulate Accept reading A1 before creating the connected socket.
+// Packets already on the shared socket must stay ordered within each flow.
+func TestDrainQueuedInterleaved(t *testing.T) {
+	server := listenOriginalDstUDP(t)
+	l := &redirectListener{ln: server, md: metadata{readBufferSize: 4096}}
+	a, b := udpClient(t), udpClient(t)
+	dst := server.LocalAddr().(*net.UDPAddr)
+	for _, pkt := range []struct {
+		src  *net.UDPConn
+		data string
+	}{{a, "A1"}, {b, "B1"}, {a, "A2"}, {b, "B2"}} {
+		if _, err := pkt.src.WriteToUDP([]byte(pkt.data), dst); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := server.SetReadDeadline(time.Now().Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 64)
+	n, src, err := server.ReadFromUDP(buf)
+	if err != nil || string(buf[:n]) != "A1" {
+		t.Fatalf("first packet = %q, %v", buf[:n], err)
+	}
+	got := l.drainQueued(src, dst)
+	if len(got) != 1 || string(got[0]) != "A2" {
+		t.Fatalf("queued for A = %q, want [A2]", got)
+	}
+	bufpool.Put(got[0])
+	got = l.drainQueued(b.LocalAddr().(*net.UDPAddr), dst)
+	if len(got) != 2 || string(got[0]) != "B1" || string(got[1]) != "B2" {
+		t.Fatalf("queued for B = %q, want [B1 B2]", got)
+	}
+	for _, d := range got {
+		bufpool.Put(d)
 	}
 }
