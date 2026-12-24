@@ -125,7 +125,12 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, conn net.Conn, opts ...HandleO
 		// inside dial only runs when a new upstream connection is needed, so
 		// it misses a request answered from the cache and a request that
 		// arrives after the bypass was reloaded.
-		if reqHost := normalizeHost(req.Host, "80"); reqHost != "" {
+		if reqHost := normalizeHost(req.Host, ho.DefaultHTTPPort()); reqHost != "" {
+			// MITM already selected its node during the TLS handshake.
+			// Record the request authority even on a cache hit or a reused connection.
+			if ho.DecryptedTLS {
+				ro.Host = reqHost
+			}
 			if err := ho.CheckBypass(ctx, "tcp", reqHost,
 				bypass.WithPathOption(req.RequestURI)); err != nil {
 				if cc != nil {
@@ -239,7 +244,7 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, conn net.Conn, opts ...HandleO
 					}
 					return err
 				}
-				upstreamHost = normalizeHost(ro.HTTP.Host, "80")
+				upstreamHost = normalizeHost(ro.HTTP.Host, ho.DefaultHTTPPort())
 
 				ho.Log = log.WithFields(map[string]any{"src": cc.LocalAddr().String(), "dst": cc.RemoteAddr().String()})
 				log = ho.Log
@@ -319,7 +324,7 @@ func (h *Sniffer) HandleHTTP(ctx context.Context, conn net.Conn, opts ...HandleO
 		ho.RecorderObject.Retries = 0
 
 		// Re-dial on host change (DNS override reuses same conn for same host).
-		if reqHost := normalizeHost(req.Host, "80"); reqHost != "" && reqHost != upstreamHost {
+		if reqHost := normalizeHost(req.Host, ho.DefaultHTTPPort()); reqHost != "" && reqHost != upstreamHost {
 			if cc != nil {
 				cc.Close()
 			}
@@ -462,7 +467,7 @@ func (h *Sniffer) dial(ctx context.Context, req *http.Request, ho *HandleOptions
 	}
 
 	ro := ho.RecorderObject
-	host := normalizeHost(req.Host, "80")
+	host := normalizeHost(req.Host, ho.DefaultHTTPPort())
 	if host != "" {
 		ro.Host = host
 		ho.Log = ho.Log.WithFields(map[string]any{

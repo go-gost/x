@@ -47,6 +47,10 @@ type HandleOptions struct {
 	HTTPKeepalive bool
 	ReadTimeout   time.Duration
 
+	// DecryptedTLS marks HTTP read from a terminated TLS connection: a Host
+	// without a port then means 443, not 80.
+	DecryptedTLS bool
+
 	// ClientID derives a stable client identity from the parsed request.
 	// The HTTP sniffer stores it in the selection context so hash and sticky
 	// selectors can keep a client on the same node.
@@ -110,6 +114,21 @@ func WithHTTPKeepalive(keepalive bool) HandleOption {
 	return func(opts *HandleOptions) {
 		opts.HTTPKeepalive = keepalive
 	}
+}
+
+// WithDecryptedTLS marks the HTTP as read from a terminated TLS connection.
+func WithDecryptedTLS(decrypted bool) HandleOption {
+	return func(opts *HandleOptions) {
+		opts.DecryptedTLS = decrypted
+	}
+}
+
+// DefaultHTTPPort returns the port of a request whose Host names none.
+func (ho *HandleOptions) DefaultHTTPPort() string {
+	if ho != nil && ho.DecryptedTLS {
+		return "443"
+	}
+	return "80"
 }
 
 // WithNode sets a pre-resolved chain node to connect to, bypassing hop selection.
