@@ -291,6 +291,9 @@ type AdmissionConfig struct {
 
 type BypassConfig struct {
 	Name string `json:"name"`
+	// SyncInitialLoad requires a successful first read of a local file
+	// before registration. Subsequent reloads are still asynchronous.
+	SyncInitialLoad bool `yaml:"syncInitialLoad,omitempty" json:"syncInitialLoad,omitempty"`
 	// Deprecated: use whitelist instead
 	Reverse   bool          `yaml:",omitempty" json:"reverse,omitempty"`
 	Whitelist bool          `yaml:",omitempty" json:"whitelist,omitempty"`

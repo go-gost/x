@@ -123,7 +123,10 @@ func createBypass(ctx *gin.Context) {
 	//       200: createBypassResponse
 
 	var req createBypassRequest
-	ctx.ShouldBindJSON(&req.Data)
+	if err := ctx.ShouldBindJSON(&req.Data); err != nil {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		return
+	}
 
 	name := strings.TrimSpace(req.Data.Name)
 	if name == "" {
@@ -137,7 +140,11 @@ func createBypass(ctx *gin.Context) {
 		return
 	}
 
-	v := parser.ParseBypass(&req.Data)
+	v, err := parser.ParseBypassWithError(&req.Data)
+	if err != nil {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		return
+	}
 
 	if err := registry.BypassRegistry().Register(name, dashboard.WrapBypass(name, v)); err != nil {
 		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeDup, fmt.Sprintf("bypass %s already exists", name)))
@@ -182,7 +189,10 @@ func updateBypass(ctx *gin.Context) {
 
 	var req updateBypassRequest
 	ctx.ShouldBindUri(&req)
-	ctx.ShouldBindJSON(&req.Data)
+	if err := ctx.ShouldBindJSON(&req.Data); err != nil {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		return
+	}
 
 	name := strings.TrimSpace(req.Bypass)
 
@@ -193,7 +203,11 @@ func updateBypass(ctx *gin.Context) {
 
 	req.Data.Name = name
 
-	v := parser.ParseBypass(&req.Data)
+	v, err := parser.ParseBypassWithError(&req.Data)
+	if err != nil {
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		return
+	}
 
 	registry.BypassRegistry().Unregister(name)
 

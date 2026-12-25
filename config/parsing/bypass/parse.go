@@ -2,6 +2,8 @@ package bypass
 
 import (
 	"crypto/tls"
+	"fmt"
+	"os"
 	"strings"
 
 	"github.com/go-gost/core/bypass"
@@ -19,8 +21,31 @@ import (
 // backends (HTTP or gRPC) when cfg.Plugin is set, or constructs an in-process
 // bypass with optional file, Redis, and HTTP hot-reload support.
 func ParseBypass(cfg *config.BypassConfig) bypass.Bypass {
+	bp, err := ParseBypassWithError(cfg)
+	if err != nil {
+		logger.Default().Errorf("bypass %s: %v", cfg.Name, err)
+	}
+	return bp
+}
+
+// ParseBypassWithError reports configuration and synchronous first-read
+// errors so callers can reject an update before replacing a working bypass.
+func ParseBypassWithError(cfg *config.BypassConfig) (bypass.Bypass, error) {
 	if cfg == nil {
-		return nil
+		return nil, nil
+	}
+	if cfg.SyncInitialLoad {
+		if cfg.File == nil || cfg.File.Path == "" || cfg.Plugin != nil || cfg.HTTP != nil || cfg.Redis != nil {
+			return nil, fmt.Errorf("syncInitialLoad requires file.path and cannot be combined with plugin, http or redis")
+		}
+		// Avoid blocking service startup on a named pipe or device.
+		info, err := os.Stat(cfg.File.Path)
+		if err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("syncInitialLoad requires a regular file: %s", cfg.File.Path)
+		}
 	}
 
 	if cfg.Plugin != nil {
@@ -43,14 +68,14 @@ func ParseBypass(cfg *config.BypassConfig) bypass.Bypass {
 				plugin.TLSConfigOption(tlsCfg),
 				plugin.TimeoutOption(cfg.Plugin.Timeout),
 				plugin.WhitelistOption(whitelist),
-			)
+			), nil
 		default:
 			return bypass_plugin.NewGRPCPlugin(
 				cfg.Name, cfg.Plugin.Addr,
 				plugin.TokenOption(cfg.Plugin.Token),
 				plugin.TLSConfigOption(tlsCfg),
 				plugin.WhitelistOption(whitelist),
-			)
+			), nil
 		}
 	}
 
@@ -83,7 +108,10 @@ func ParseBypass(cfg *config.BypassConfig) bypass.Bypass {
 		)))
 	}
 
-	return xbypass.NewBypass(opts...)
+	if cfg.SyncInitialLoad {
+		return xbypass.NewBypassWithInitialLoad(opts...)
+	}
+	return xbypass.NewBypass(opts...), nil
 }
 
 // List resolves one or more bypass names from the registry. It returns only

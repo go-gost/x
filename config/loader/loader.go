@@ -7,6 +7,7 @@ package loader
 
 import (
 	"fmt"
+	"io"
 	"strings"
 
 	"github.com/go-gost/core/admission"
@@ -180,7 +181,17 @@ func register(cfg *config.Config) error {
 	{
 		var entries []named[bypass.Bypass]
 		for _, c := range cfg.Bypasses {
-			entries = append(entries, named[bypass.Bypass]{c.Name, dashboard.WrapBypass(c.Name, bypass_parser.ParseBypass(c))})
+			bp, err := bypass_parser.ParseBypassWithError(c)
+			if err != nil {
+				// Earlier entries may already own background reloaders.
+				for _, entry := range entries {
+					if closer, ok := entry.v.(io.Closer); ok {
+						_ = closer.Close()
+					}
+				}
+				return fmt.Errorf("bypass %q: %w", c.Name, err)
+			}
+			entries = append(entries, named[bypass.Bypass]{c.Name, dashboard.WrapBypass(c.Name, bp)})
 		}
 		if err := registerGroup(entries, registry.BypassRegistry()); err != nil {
 			return err
