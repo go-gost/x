@@ -95,6 +95,10 @@ definitions:
                 type: boolean
                 x-deprecated: true
                 x-go-name: Reverse
+            syncInitialLoad:
+                description: Wait for a successful first read of a regular local file before registration. Incompatible with plugin, http and redis.
+                type: boolean
+                x-go-name: SyncInitialLoad
             whitelist:
                 type: boolean
                 x-go-name: Whitelist
