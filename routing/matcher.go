@@ -615,11 +615,10 @@ func bypass(tree *matchersTree, names ...string) error {
 	name := names[0]
 
 	tree.matcher = func(req *routing.Request) bool {
-		if bp := registry.BypassRegistry().Get(name); bp != nil {
-			v := bp.Contains(context.Background(), "tcp", req.Host)
-			return !v
-		}
-		return false
+		// A lazy wrapper returns false from Contains when the name is missing.
+		// Resolve once per request so that negation cannot turn that into a hit.
+		bp := registry.LookupBypass(name)
+		return bp != nil && !bp.Contains(context.Background(), "tcp", req.Host)
 	}
 
 	return nil
