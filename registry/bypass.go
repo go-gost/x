@@ -29,6 +29,13 @@ func (r *bypassRegistry) get(name string) bypass.Bypass {
 	return r.registry.Get(name)
 }
 
+// LookupBypass returns the currently registered bypass, or nil if absent.
+// Unlike BypassRegistry().Get, it does not return a lazy wrapper. Call it
+// on each evaluation to observe registrations and replacements.
+func LookupBypass(name string) bypass.Bypass {
+	return bypassReg.get(name)
+}
+
 type bypassWrapper struct {
 	name string
 	r    *bypassRegistry
