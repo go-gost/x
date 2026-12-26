@@ -40,6 +40,7 @@ import (
 	"github.com/go-gost/core/routing"
 	"github.com/go-gost/core/selector"
 	"github.com/go-gost/x/internal/probe"
+	xrouting "github.com/go-gost/x/routing"
 )
 
 var (
@@ -147,6 +148,7 @@ func (c *Chain) Route(ctx context.Context, network, address string, opts ...chai
 			hop.HostSelectOption(options.Host),
 		)
 		if node == nil {
+			rt.incomplete = true
 			return rt
 		}
 		if node.Options().Transport.Multiplex() {
@@ -163,6 +165,7 @@ func (c *Chain) Route(ctx context.Context, network, address string, opts ...chai
 }
 
 type chainGroup struct {
+	strict     bool
 	entries    []*ChainEntry
 	selector   selector.Selector[chain.Chainer]
 	logger     logger.Logger
@@ -177,6 +180,21 @@ func NewChainGroup(chains ...chain.Chainer) *chainGroup {
 		entries[i] = NewChainEntry(c, nil, nil)
 	}
 	return &chainGroup{entries: entries}
+}
+
+// WithStrict disables implicit direct and truncated routes. Set before
+// WithGroupEntries, which may start background probes.
+func (p *chainGroup) WithStrict(strict bool) *chainGroup {
+	p.strict = strict
+	return p
+}
+
+func completeRoute(rt chain.Route) bool {
+	if rt == nil || len(rt.Nodes()) == 0 {
+		return false
+	}
+	r, ok := rt.(*chainRoute)
+	return !ok || !r.incomplete
 }
 
 func (p *chainGroup) WithSelector(s selector.Selector[chain.Chainer]) *chainGroup {
@@ -211,7 +229,10 @@ func (p *chainGroup) WithGroupLogger(log logger.Logger) *chainGroup {
 
 func (p *chainGroup) Route(ctx context.Context, network, address string, opts ...chain.RouteOption) chain.Route {
 	if c := p.selectChain(ctx, network, address, opts...); c != nil {
-		return c.Route(ctx, network, address, opts...)
+		rt := c.Route(ctx, network, address, opts...)
+		if !p.strict || completeRoute(rt) {
+			return rt
+		}
 	}
 	return nil
 }
@@ -250,10 +271,21 @@ func (p *chainGroup) selectChain(ctx context.Context, network, address string, o
 		Host:    options.Host,
 	}
 
+	var evaluation *xrouting.BypassEvaluation
+	if p.strict {
+		evaluation = &xrouting.BypassEvaluation{}
+	}
 	eligible := make([]chain.Chainer, 0, len(p.entries))
 	for _, e := range p.entries {
 		if e.matcher != nil {
-			if !e.matcher.Match(&req) {
+			matched, err := evaluation.Match(e.matcher, &req)
+			if err != nil {
+				if p.logger != nil {
+					p.logger.Warn(err)
+				}
+				return nil
+			}
+			if !matched {
 				continue
 			}
 			if p.logger != nil {
@@ -329,7 +361,7 @@ func (p *chainGroup) probeEntry(ctx context.Context, e *ChainEntry, cfg *chain.P
 	// Route through the probe lifecycle context so cancellation (reload/close)
 	// aborts an in-flight probe instead of blocking forever on a stuck route.
 	route := e.chainer.Route(ctx, "tcp", addr)
-	if route == nil {
+	if route == nil || (p.strict && !completeRoute(route)) {
 		e.marker.Mark()
 		if p.logger != nil {
 			p.logger.Debug("chain entry probe: no route available")

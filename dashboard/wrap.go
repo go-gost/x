@@ -61,6 +61,12 @@ func WrapBypass(name string, next bypass.Bypass) bypass.Bypass {
 
 func (w *bypassWrapper) IsWhitelist() bool { return w.next.IsWhitelist() }
 
+// Ready preserves optional initial-load state through instrumentation.
+func (w *bypassWrapper) Ready() bool {
+	v, ok := w.next.(interface{ Ready() bool })
+	return !ok || v.Ready()
+}
+
 func (w *bypassWrapper) Contains(ctx context.Context, network, addr string, opts ...bypass.Option) bool {
 	var o bypass.Options
 	if len(opts) > 0 {

@@ -135,8 +135,9 @@ func ChainRouteOption(c chain.Chainer) RouteOption {
 }
 
 type chainRoute struct {
-	nodes   []*chain.Node
-	options RouteOptions
+	incomplete bool // a hop returned no node, even if earlier hops succeeded
+	nodes      []*chain.Node
+	options    RouteOptions
 }
 
 // NewRoute creates a new route with the given options.
