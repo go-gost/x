@@ -142,7 +142,7 @@ func createBypass(ctx *gin.Context) {
 
 	v, err := parser.ParseBypassWithError(&req.Data)
 	if err != nil {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, "invalid bypass configuration or failed initial load"))
 		return
 	}
 
@@ -205,7 +205,7 @@ func updateBypass(ctx *gin.Context) {
 
 	v, err := parser.ParseBypassWithError(&req.Data)
 	if err != nil {
-		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, err.Error()))
+		writeError(ctx, NewError(http.StatusBadRequest, ErrCodeInvalid, "invalid bypass configuration or failed initial load"))
 		return
 	}
 

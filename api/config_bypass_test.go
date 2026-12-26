@@ -29,15 +29,26 @@ func TestBypassSyncInitialLoadAPI(t *testing.T) {
 		config.Set(old)
 	})
 	router := gin.New()
-	router.POST("/bypasses", createBypass)
-	router.PUT("/bypasses/:bypass", updateBypass)
+	Register(router, nil)
 	path := filepath.Join(t.TempDir(), "domains.txt")
 	body := fmt.Sprintf(`{"name":%q,"syncInitialLoad":true,"file":{"path":%q}}`, name, path)
 	request := func(method, url string, want int) {
 		t.Helper()
 		w := httptest.NewRecorder()
-		router.ServeHTTP(w, httptest.NewRequest(method, url, strings.NewReader(body)))
+		router.ServeHTTP(w, httptest.NewRequest(method, "/config"+url, strings.NewReader(body)))
 		require.Equal(t, want, w.Code, w.Body.String())
+		require.NotContains(t, w.Body.String(), path)
+	}
+	protected := gin.New()
+	Register(protected, &Options{Auther: stubAuther{}})
+	for method, url := range map[string]string{
+		http.MethodPost: "/config/bypasses",
+		http.MethodPut:  "/config/bypasses/" + name,
+	} {
+		w := httptest.NewRecorder()
+		protected.ServeHTTP(w, httptest.NewRequest(method, url, strings.NewReader(body)))
+		require.Equal(t, http.StatusUnauthorized, w.Code)
+		require.NotContains(t, w.Body.String(), path)
 	}
 	request(http.MethodPost, "/bypasses", http.StatusBadRequest)
 	require.False(t, reg.IsRegistered(name))

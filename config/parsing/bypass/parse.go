@@ -3,7 +3,6 @@ package bypass
 import (
 	"crypto/tls"
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/go-gost/core/bypass"
@@ -37,14 +36,6 @@ func ParseBypassWithError(cfg *config.BypassConfig) (bypass.Bypass, error) {
 	if cfg.SyncInitialLoad {
 		if cfg.File == nil || cfg.File.Path == "" || cfg.Plugin != nil || cfg.HTTP != nil || cfg.Redis != nil {
 			return nil, fmt.Errorf("syncInitialLoad requires file.path and cannot be combined with plugin, http or redis")
-		}
-		// Avoid blocking service startup on a named pipe or device.
-		info, err := os.Stat(cfg.File.Path)
-		if err != nil {
-			return nil, err
-		}
-		if !info.Mode().IsRegular() {
-			return nil, fmt.Errorf("syncInitialLoad requires a regular file: %s", cfg.File.Path)
 		}
 	}
 
@@ -90,7 +81,11 @@ func ParseBypassWithError(cfg *config.BypassConfig) (bypass.Bypass, error) {
 		})),
 	}
 	if cfg.File != nil && cfg.File.Path != "" {
-		opts = append(opts, xbypass.FileLoaderOption(loader.FileLoader(cfg.File.Path)))
+		newLoader := loader.FileLoader
+		if cfg.SyncInitialLoad {
+			newLoader = loader.RegularFileLoader
+		}
+		opts = append(opts, xbypass.FileLoaderOption(newLoader(cfg.File.Path)))
 	}
 	if cfg.Redis != nil && cfg.Redis.Addr != "" {
 		opts = append(opts, xbypass.RedisLoaderOption(loader.RedisSetLoader(
