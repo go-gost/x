@@ -174,7 +174,7 @@ func (ln *listener) getConn(raddr net.Addr) *conn {
 
 // conn is a server side connection for UDP client peer, it implements net.Conn and net.PacketConn.
 type conn struct {
-	net.PacketConn
+	pc         net.PacketConn
 	readTimer  *deadline.Deadline
 	localAddr  net.Addr
 	remoteAddr net.Addr
@@ -183,11 +183,13 @@ type conn struct {
 	closed     chan struct{}
 	closeMutex sync.Mutex
 	keepalive  bool
+
+	writeDeadline atomic.Pointer[time.Time]
 }
 
 func newConn(c net.PacketConn, laddr, remoteAddr net.Addr, queueSize int, keepalive bool) *conn {
 	return &conn{
-		PacketConn: c,
+		pc:         c,
 		readTimer:  deadline.New(),
 		localAddr:  laddr,
 		remoteAddr: remoteAddr,
@@ -195,6 +197,23 @@ func newConn(c net.PacketConn, laddr, remoteAddr net.Addr, queueSize int, keepal
 		closed:     make(chan struct{}),
 		keepalive:  keepalive,
 	}
+}
+
+// A peer must never set a deadline on the shared socket. Check before
+// dispatching a write: a WriteTo already in progress cannot be interrupted
+// independently of other peers.
+func expired(t *time.Time) bool {
+	return t != nil && !t.IsZero() && !time.Now().Before(*t)
+}
+
+func (c *conn) SetDeadline(t time.Time) error {
+	c.SetReadDeadline(t)
+	return c.SetWriteDeadline(t)
+}
+
+func (c *conn) SetWriteDeadline(t time.Time) error {
+	c.writeDeadline.Store(&t)
+	return nil
 }
 
 // Reads wait on the peer queue. A deadline on the shared PacketConn would
@@ -205,8 +224,15 @@ func (c *conn) SetReadDeadline(t time.Time) error {
 }
 
 func (c *conn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
+	// Prefer an expired deadline even if a datagram is already queued.
+	done := c.readTimer.Done()
 	select {
-	case <-c.readTimer.Done():
+	case <-done:
+		return 0, nil, os.ErrDeadlineExceeded
+	default:
+	}
+	select {
+	case <-done:
 		return 0, nil, os.ErrDeadlineExceeded
 	case bb := <-c.rc:
 		n = copy(b, bb)
@@ -234,7 +260,10 @@ func (c *conn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 	}
 	c.SetIdle(false)
 
-	return c.PacketConn.WriteTo(b, addr)
+	if expired(c.writeDeadline.Load()) {
+		return 0, os.ErrDeadlineExceeded
+	}
+	return c.pc.WriteTo(b, addr)
 }
 
 func (c *conn) Write(b []byte) (n int, err error) {
@@ -305,9 +334,15 @@ type datagramConn struct {
 	offset     int
 	localAddr  net.Addr
 	remoteAddr net.Addr
+
+	readDeadline  atomic.Pointer[time.Time]
+	writeDeadline atomic.Pointer[time.Time]
 }
 
 func (c *datagramConn) Read(b []byte) (n int, err error) {
+	if expired(c.readDeadline.Load()) {
+		return 0, os.ErrDeadlineExceeded
+	}
 	if c.data == nil || c.offset >= len(c.data) {
 		return 0, net.ErrClosed
 	}
@@ -317,7 +352,7 @@ func (c *datagramConn) Read(b []byte) (n int, err error) {
 }
 
 func (c *datagramConn) Write(b []byte) (n int, err error) {
-	return c.pc.WriteTo(b, c.remoteAddr)
+	return c.WriteTo(b, c.remoteAddr)
 }
 
 // ReadFrom implements net.PacketConn. It reads the buffered datagram and
@@ -331,6 +366,9 @@ func (c *datagramConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 // WriteTo implements net.PacketConn. It sends b to addr via the underlying
 // PacketConn, ignoring the stored remoteAddr.
 func (c *datagramConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
+	if expired(c.writeDeadline.Load()) {
+		return 0, os.ErrDeadlineExceeded
+	}
 	return c.pc.WriteTo(b, addr)
 }
 
@@ -349,13 +387,16 @@ func (c *datagramConn) RemoteAddr() net.Addr {
 }
 
 func (c *datagramConn) SetDeadline(t time.Time) error {
-	return c.pc.SetReadDeadline(t)
+	c.SetReadDeadline(t)
+	return c.SetWriteDeadline(t)
 }
 
 func (c *datagramConn) SetReadDeadline(t time.Time) error {
-	return c.pc.SetReadDeadline(t)
+	c.readDeadline.Store(&t)
+	return nil
 }
 
 func (c *datagramConn) SetWriteDeadline(t time.Time) error {
-	return c.pc.SetWriteDeadline(t)
+	c.writeDeadline.Store(&t)
+	return nil
 }
