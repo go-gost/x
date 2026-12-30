@@ -11,7 +11,6 @@ import (
 
 	"github.com/go-gost/core/connector"
 	"github.com/go-gost/go-shadowsocks2/socks"
-	"github.com/go-gost/x/internal/util/ss/none"
 	xlogger "github.com/go-gost/x/logger"
 	mdx "github.com/go-gost/x/metadata"
 )
@@ -64,17 +63,12 @@ func TestConnectTargetNotOverwrittenByPool(t *testing.T) {
 		t.Fatalf("first Write: %v", err)
 	}
 
-	// initWriter frames the target as [salt][2-byte length][addr].
+	// The none cipher writes the raw target address followed by the payload.
 	data := cap1.buf.Bytes()
-	payload := data[none.Cipher.SaltSize():]
-	if len(payload) < 2 {
-		t.Fatalf("captured payload too short: %d bytes: %x", len(payload), data)
+	addr := socks.SplitAddr(data)
+	if addr == nil {
+		t.Fatalf("no target address captured: %x", data)
 	}
-	n := int(payload[0])<<8 | int(payload[1])
-	if len(payload) < 2+n {
-		t.Fatalf("captured payload too short: len=%d, need %d: %x", len(payload), 2+n, data)
-	}
-	addr := socks.SplitAddr(payload[2 : 2+n])
 	if got, want := addr.String(), "1.2.3.4:80"; got != want {
 		t.Fatalf("first conn wrote target %q, want %q (captured %x)", got, want, data)
 	}
