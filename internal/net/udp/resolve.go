@@ -2,6 +2,7 @@ package udp
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -13,6 +14,9 @@ import (
 	"github.com/go-gost/core/resolver"
 	ictx "github.com/go-gost/x/internal/ctx"
 )
+
+// ErrUnresolved marks a datagram whose destination name did not resolve.
+var ErrUnresolved = errors.New("no address for destination")
 
 // ResolvePacketConn resolves domain destinations before writing to a direct UDP socket.
 // If the router enables resolved bypass checks, it drops denied datagrams before sending.
@@ -60,7 +64,7 @@ func (c *resolvePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) {
 		ips, _ = net.DefaultResolver.LookupIP(ctx, "ip", host)
 	}
 	if len(ips) == 0 {
-		return 0, fmt.Errorf("udp: cannot resolve %s", host)
+		return 0, fmt.Errorf("udp: cannot resolve %s: %w", host, ErrUnresolved)
 	}
 
 	ip := ips[0]

@@ -23,6 +23,8 @@ type Relay struct {
 	readTimeout time.Duration
 	bypass      bypass.Bypass
 	logger      logger.Logger
+
+	recoverSendErrors bool
 }
 
 // NewRelay creates a Relay that copies datagrams between pc1 and pc2.
@@ -63,6 +65,13 @@ func (r *Relay) WithBufferSize(n int) *Relay {
 // detect dead associations.
 func (r *Relay) WithReadTimeout(d time.Duration) *Relay {
 	r.readTimeout = d
+	return r
+}
+
+// WithRecoverableSendErrors makes a send that fails for one destination drop
+// that datagram instead of ending the relay. Other send errors still end it.
+func (r *Relay) WithRecoverableSendErrors() *Relay {
+	r.recoverSendErrors = true
 	return r
 }
 
@@ -109,7 +118,7 @@ func (r *Relay) Run(ctx context.Context) (err error) {
 				}
 
 				if _, err := r.pc2.WriteTo(b[:n], raddr); err != nil {
-					return err
+					return r.sendFailed(raddr, err)
 				}
 
 				if r.logger != nil {
@@ -159,7 +168,7 @@ func (r *Relay) Run(ctx context.Context) (err error) {
 				}
 
 				if _, err := r.pc1.WriteTo(b[:n], raddr); err != nil {
-					return err
+					return r.sendFailed(raddr, err)
 				}
 
 				if r.logger != nil {
@@ -188,4 +197,16 @@ func (r *Relay) Run(ctx context.Context) (err error) {
 	r.pc2.Close()
 
 	return
+}
+
+// sendFailed decides whether a failed send ends the relay. With
+// WithRecoverableSendErrors, a per-datagram error drops that datagram only.
+func (r *Relay) sendFailed(raddr net.Addr, err error) error {
+	if !r.recoverSendErrors || !isRecoverableSendError(err) {
+		return err
+	}
+	if r.logger != nil {
+		r.logger.Debugf("udp relay: drop datagram to %s: %v", raddr, err)
+	}
+	return nil
 }
