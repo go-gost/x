@@ -47,7 +47,7 @@ var (
 	nodeReg      reg.Registry[*config.NodeConfig]  = new(registry[*config.NodeConfig])
 	autherReg    reg.Registry[auth.Authenticator]  = new(autherRegistry)
 	admissionReg reg.Registry[admission.Admission] = new(admissionRegistry)
-	bypassReg    reg.Registry[bypass.Bypass]       = new(bypassRegistry)
+	bypassReg                                      = new(bypassRegistry)
 	resolverReg  reg.Registry[resolver.Resolver]   = new(resolverRegistry)
 	hostsReg     reg.Registry[hosts.HostMapper]    = new(hostsRegistry)
 	recorderReg  reg.Registry[recorder.Recorder]   = new(recorderRegistry)
