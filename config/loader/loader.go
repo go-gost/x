@@ -68,6 +68,15 @@ func Load(cfg *config.Config) error {
 	return defaultLoader.Load(cfg)
 }
 
+// LoadWithStatus loads cfg and reports whether registry replacement has begun.
+// If err is non-nil and started is false, the existing TLS config and registries
+// are untouched (the default logger may have changed). Callers can restore
+// their logger and other global settings without restarting running services.
+// If started is true, a failure may have partially updated the registries.
+func LoadWithStatus(cfg *config.Config) (started bool, err error) {
+	return defaultLoader.loadWithStatus(cfg)
+}
+
 // loader holds no state; its Load method is the entry point for converting
 // a config into running components.
 type loader struct{}
@@ -75,11 +84,16 @@ type loader struct{}
 // Load builds the default TLS config, registers all named components from
 // cfg into the global registries, and sets the default logger and TLS config.
 func (l *loader) Load(cfg *config.Config) error {
+	_, err := l.loadWithStatus(cfg)
+	return err
+}
+
+func (l *loader) loadWithStatus(cfg *config.Config) (bool, error) {
 	if cfg == nil {
-		return nil
+		return false, nil
 	}
 	if err := cfg.ValidateAutherReferences(); err != nil {
-		return err
+		return false, err
 	}
 
 	logCfg := cfg.Log
@@ -90,16 +104,11 @@ func (l *loader) Load(cfg *config.Config) error {
 
 	tlsCfg, err := parsing.BuildDefaultTLSConfig(cfg.TLS)
 	if err != nil {
-		return err
+		return false, err
 	}
-
 	parsing.SetDefaultTLSConfig(tlsCfg)
 
-	if err := register(cfg); err != nil {
-		return err
-	}
-
-	return nil
+	return true, register(cfg)
 }
 
 // named is a generic name+value pair used to buffer parsed components
