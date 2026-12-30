@@ -205,6 +205,7 @@ func (ps *patternSet) matchAny(addr string) bool {
 // exact address matchers. Patterns can be loaded from static config,
 // file, Redis, or HTTP sources with optional periodic reload.
 type localBypass struct {
+	ready      bool
 	patterns   *patternSet
 	options    options
 	logger     logger.Logger
@@ -321,9 +322,18 @@ func (p *localBypass) reload(ctx context.Context) error {
 
 	p.mu.Lock()
 	p.patterns = ps
+	p.ready = true
 	p.mu.Unlock()
 
 	return nil
+}
+
+// Ready reports whether a successful snapshot (possibly empty) exists.
+// Strict groups must not treat an outstanding first read as an empty list.
+func (p *localBypass) Ready() bool {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	return p.ready
 }
 
 // hasExternalLoaders reports whether any external pattern source (file, Redis,

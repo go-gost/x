@@ -118,6 +118,21 @@ func (r *Router) dial(ctx context.Context, network, address, host string, log lo
 
 	log.Debugf("dial %s/%s", address, network)
 
+	// A retry may reselect nodes within the chosen chain, but must not
+	// reclassify this dial after a matcher reload or a probe transition.
+	chainer := r.options.Chain
+	group, _ := chainer.(*chainGroup)
+	strict := group != nil && group.strict
+	if strict {
+		if host == "" {
+			return nil, ErrEmptyRoute
+		}
+		chainer = group.selectChain(ctx, network, address, chain.WithHostRouteOption(host))
+		if chainer == nil {
+			return nil, ErrEmptyRoute
+		}
+	}
+
 	for i := 0; i < count; i++ {
 		func() {
 			ctx := ctx
@@ -144,8 +159,12 @@ func (r *Router) dial(ctx context.Context, network, address, host string, log lo
 			}
 
 			var route chain.Route
-			if r.options.Chain != nil {
-				route = r.options.Chain.Route(ctx, network, ipAddr, chain.WithHostRouteOption(host))
+			if chainer != nil {
+				route = chainer.Route(ctx, network, ipAddr, chain.WithHostRouteOption(host))
+			}
+			if strict && !completeRoute(route) {
+				err = ErrEmptyRoute
+				return
 			}
 
 			if buf == nil {

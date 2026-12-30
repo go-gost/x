@@ -191,6 +191,13 @@ func ParseService(cfg *config.ServiceConfig) (service.Service, error) {
 		labels = mdutil.GetStringMapString(md, parsing.MDKeyLabels)
 	}
 
+	if err := validateStrictGroup(cfg.Listener.Chain, cfg.Listener.ChainGroup, ignoreChain); err != nil {
+		return nil, fmt.Errorf("listener: %w", err)
+	}
+	if err := validateStrictGroup(cfg.Handler.Chain, cfg.Handler.ChainGroup, ignoreChain); err != nil {
+		return nil, fmt.Errorf("handler: %w", err)
+	}
+
 	if len(labels) > 0 {
 		serviceLogger = serviceLogger.WithFields(map[string]any{
 			"labels": labels,
@@ -677,6 +684,7 @@ func chainGroup(name string, group *config.ChainGroupConfig, log logger.Logger) 
 	}
 
 	return xchain.NewChainGroup().
+		WithStrict(group != nil && group.Strict).
 		WithGroupEntries(entries...).
 		WithSelector(sel).
 		WithGroupLogger(log)
@@ -689,4 +697,27 @@ func observerResetTraffic(md map[string]any) bool {
 		return false
 	}
 	return mdutil.GetBool(metadata.NewMetadata(md), parsing.MDKeyObserverResetTraffic)
+}
+
+// Validate before binding the listener. Skipping a malformed rule could
+// leave an unintended fallback eligible, or remove the entire group.
+func validateStrictGroup(name string, group *config.ChainGroupConfig, ignore bool) error {
+	if group == nil || !group.Strict {
+		return nil
+	}
+	if ignore || name != "" {
+		return fmt.Errorf("strict chainGroup conflicts with ignoreChain or chain")
+	}
+	if len(group.Chains) == 0 {
+		return fmt.Errorf("empty strict chainGroup")
+	}
+	for _, e := range group.Chains {
+		if e == nil || e.Chain == "" || e.Matcher == nil || e.Matcher.Rule == "" {
+			return fmt.Errorf("strict chainGroup requires a chain and matcher per entry")
+		}
+		if _, err := xrouting.NewMatcher(e.Matcher.Rule); err != nil {
+			return fmt.Errorf("strict chainGroup %q: %w", e.Chain, err)
+		}
+	}
+	return nil
 }

@@ -825,6 +825,8 @@ func gostDecodeHook() mapstructure.DecodeHookFunc {
 }
 
 type ChainGroupConfig struct {
+	// Strict requires an explicitly matched, complete chain for outbound dials.
+	Strict   bool               `yaml:",omitempty" json:"strict,omitempty"`
 	Chains   []*ChainGroupEntry `yaml:",omitempty" json:"chains,omitempty"`
 	Selector *SelectorConfig    `yaml:",omitempty" json:"selector,omitempty"`
 }

@@ -72,11 +72,13 @@ func (m *matcher) Match(req *routing.Request) bool {
 		return false
 	}
 
-	return m.tree.match(req)
+	return m.tree.match(req, nil)
 }
 
 // matchersTree represents the matchers tree structure.
 type matchersTree struct {
+	bypassName string
+	negated    bool
 	// matcher is a matcher func used to match HTTP request properties.
 	// If matcher is not nil, it means that this matcherTree is a leaf of the tree.
 	// It is therefore mutually exclusive with left and right.
@@ -88,21 +90,24 @@ type matchersTree struct {
 	right *matchersTree
 }
 
-func (m *matchersTree) match(req *routing.Request) bool {
+func (m *matchersTree) match(req *routing.Request, eval *BypassEvaluation) bool {
 	if m == nil {
 		// This should never happen as it should have been detected during parsing.
 		return false
 	}
 
+	if eval != nil && m.bypassName != "" {
+		return eval.lookup(m.bypassName, req.Host) != m.negated
+	}
 	if m.matcher != nil {
-		return m.matcher(req)
+		return m.matcher(req) != m.negated
 	}
 
 	switch m.operator {
 	case "or":
-		return m.left.match(req) || m.right.match(req)
+		return m.left.match(req, eval) || m.right.match(req, eval)
 	case "and":
-		return m.left.match(req) && m.right.match(req)
+		return m.left.match(req, eval) && m.right.match(req, eval)
 	default:
 		// This should never happen as it should have been detected during parsing.
 		return false
@@ -134,12 +139,10 @@ func (m *matchersTree) addRule(rule *rules.Tree, funcs matcherFuncs) error {
 			return fmt.Errorf("error while adding rule %s: %w", rule.Matcher, err)
 		}
 
-		if rule.Not {
-			matcherFunc := m.matcher
-			m.matcher = func(req *routing.Request) bool {
-				return !matcherFunc(req)
-			}
+		if rule.Matcher == "Bypass" {
+			m.bypassName = rule.Value[0]
 		}
+		m.negated = rule.Not
 	}
 
 	return nil
