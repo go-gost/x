@@ -113,6 +113,7 @@ const (
 
 type udpConn struct {
 	net.PacketConn
+	remoteMu   sync.RWMutex
 	raddr      net.Addr
 	taddr      net.Addr
 	bufferSize int
@@ -149,7 +150,7 @@ func (c *udpConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	buf := bufpool.Get(c.bufferSize)
 	defer bufpool.Put(buf)
 
-	n, c.raddr, err = c.PacketConn.ReadFrom(buf)
+	n, peer, err := c.PacketConn.ReadFrom(buf)
 	if err != nil {
 		return
 	}
@@ -162,6 +163,9 @@ func (c *udpConn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	if err != nil {
 		return
 	}
+	c.remoteMu.Lock()
+	c.raddr = peer
+	c.remoteMu.Unlock()
 	n = copy(b, buf[hlen:n])
 
 	if net.ParseIP(socksAddr.Host) != nil {
@@ -200,7 +204,7 @@ func (c *udpConn) WriteTo(b []byte, addr net.Addr) (n int, err error) {
 		return
 	}
 
-	_, err = c.PacketConn.WriteTo(bw.Bytes(), c.raddr)
+	_, err = c.PacketConn.WriteTo(bw.Bytes(), c.RemoteAddr())
 	n = len(b)
 
 	return
@@ -211,5 +215,7 @@ func (c *udpConn) Write(b []byte) (n int, err error) {
 }
 
 func (c *udpConn) RemoteAddr() net.Addr {
+	c.remoteMu.RLock()
+	defer c.remoteMu.RUnlock()
 	return c.raddr
 }

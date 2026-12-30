@@ -37,6 +37,10 @@ type metadata struct {
 	enableTor         bool
 	muxCfg            *mux.Config
 
+	udpRouteByDestination bool
+	udpMaxDestinations    int
+	udpIdleTimeout        time.Duration
+
 	observerPeriod       time.Duration
 	observerResetTraffic bool
 
@@ -71,6 +75,15 @@ func (h *socks5Handler) parseMetadata(md mdata.Metadata) (err error) {
 	h.md.udpBindDevice = mdutil.GetBool(md, "udp.bindDevice", "udpBindDevice")
 	h.md.udpBindMin = mdutil.GetInt(md, "udp.bindRange.min", "udp.minPort")
 	h.md.udpBindMax = mdutil.GetInt(md, "udp.bindRange.max", "udp.maxPort")
+	h.md.udpRouteByDestination = mdutil.GetBool(md, "udp.routeByDestination")
+	h.md.udpMaxDestinations = mdutil.GetInt(md, "udp.maxDestinations")
+	if h.md.udpMaxDestinations <= 0 {
+		h.md.udpMaxDestinations = 128
+	}
+	h.md.udpIdleTimeout = mdutil.GetDuration(md, "udp.idleTimeout")
+	if h.md.udpIdleTimeout <= 0 {
+		h.md.udpIdleTimeout = 2 * time.Minute
+	}
 
 	h.md.compatibilityMode = mdutil.GetBool(md, "comp")
 	h.md.hash = mdutil.GetString(md, "hash")

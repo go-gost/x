@@ -29,6 +29,22 @@ import (
 	xrecorder "github.com/go-gost/x/recorder"
 )
 
+func (h *socks5Handler) dialUDP(ctx context.Context, network, address string) (net.PacketConn, error) {
+	if h.md.udpBindDevice {
+		ctx = ictx.ContextWithUDPBindDevice(ctx)
+	}
+	conn, err := h.options.Router.Dial(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	pc, ok := conn.(net.PacketConn)
+	if !ok {
+		conn.Close()
+		return nil, errors.New("socks5: wrong connection type")
+	}
+	return pc, nil
+}
+
 func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network string, ro *xrecorder.HandlerRecorderObject, pStats stats.Stats, log logger.Logger) error {
 	ctx = ictx.ContextWithRecorderObject(ctx, ro)
 	log = log.WithFields(map[string]any{
@@ -72,35 +88,23 @@ func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network st
 	})
 	ro.SrcAddr = cc.LocalAddr().String()
 
-	// Verify the upstream chain is reachable before replying Success,
-	// per RFC 1928 §7.
-	var buf bytes.Buffer
-	dialContext := ictx.ContextWithRecorderObject(ictx.ContextWithBuffer(ctx, &buf), ro)
-	if h.md.udpBindDevice {
-		dialContext = ictx.ContextWithUDPBindDevice(dialContext)
+	// Only the shared route can be checked before replying. A destination
+	// route needs the address from a datagram, not the client's ASSOCIATE request.
+	var pc net.PacketConn
+	if !h.md.udpRouteByDestination {
+		var buf bytes.Buffer
+		pc, err = h.dialUDP(ictx.ContextWithBuffer(ctx, &buf), network, "")
+		ro.Route = buf.String()
+		if err != nil {
+			log.Error(err)
+			reply := gosocks5.NewReply(gosocks5.Failure, nil)
+			log.Trace(reply)
+			reply.Write(conn)
+			return err
+		}
+		defer pc.Close()
+		pc = udp.ResolvePacketConn(ctx, pc, h.options.Router, log)
 	}
-	c, err := h.options.Router.Dial(dialContext, network, "") // UDP association
-	ro.Route = buf.String()
-	if err != nil {
-		log.Error(err)
-		reply := gosocks5.NewReply(gosocks5.Failure, nil)
-		log.Trace(reply)
-		reply.Write(conn)
-		return err
-	}
-	defer c.Close()
-
-	pc, ok := c.(net.PacketConn)
-	if !ok {
-		err := errors.New("socks5: wrong connection type")
-		log.Error(err)
-		reply := gosocks5.NewReply(gosocks5.Failure, nil)
-		log.Trace(reply)
-		reply.Write(conn)
-		return err
-	}
-
-	pc = udp.ResolvePacketConn(ctx, pc, h.options.Router, log)
 
 	saddr := gosocks5.Addr{}
 	saddr.ParseFrom(cc.LocalAddr().String())
@@ -118,7 +122,6 @@ func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network st
 	}
 
 	log.Debugf("bind on %s OK", cc.LocalAddr())
-	pc = metrics.WrapPacketConn(ro.Service, pc)
 
 	{
 		// The association's relay socket feeds the same counters as its control
@@ -170,7 +173,12 @@ func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network st
 
 	ictx.SessionFromContext(ctx).Start(*ro)
 
-	r := udp.NewRelay(pc1, pc).
+	if h.md.udpRouteByDestination {
+		h.relayUDPByDestination(ctx, conn, pc1, network, log)
+		return nil
+	}
+
+	r := udp.NewRelay(pc1, metrics.WrapPacketConn(ro.Service, pc)).
 		WithService(h.options.Service).
 		WithBypass(h.options.Bypass).
 		WithBufferSize(h.md.udpBufferSize).
