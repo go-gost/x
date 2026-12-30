@@ -30,6 +30,9 @@ func TestCommandCheck(t *testing.T) {
 	check := CommandCheck(5*time.Second, os.Args[0], args...)
 	args[2] = "failure"
 	require.NoError(t, check(t.Context()))
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	require.ErrorIs(t, check(ctx), context.Canceled)
 	require.Error(t, CommandCheck(5*time.Second, os.Args[0], args...)(t.Context()))
 	args[2] = "timeout"
 	start := time.Now()
@@ -101,5 +104,65 @@ func TestAdmissionCheckExpiresWhilePolling(t *testing.T) {
 		time.Sleep(time.Minute)
 		synctest.Wait()
 		require.False(t, a.Admit(t.Context(), "tcp", ""))
+	})
+}
+
+func TestAdmissionCheckSkipsMissedTicks(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan time.Time, 10)
+		release := make(chan struct{})
+		a := NewAdmission(ReloadPeriodOption(time.Millisecond), CheckOption(func(ctx context.Context) error {
+			started <- time.Now()
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}))
+		defer a.(io.Closer).Close()
+		first := <-started
+		// Connection traffic neither starts checks nor performs command I/O.
+		for range 100 {
+			require.False(t, a.Admit(t.Context(), "tcp", "127.0.0.1"))
+		}
+		time.Sleep(3 * time.Second)
+		synctest.Wait()
+		require.Empty(t, started)
+		release <- struct{}{}
+		synctest.Wait()
+		require.Empty(t, started)
+		require.True(t, a.Admit(t.Context(), "tcp", "127.0.0.1"))
+		time.Sleep(999 * time.Millisecond)
+		synctest.Wait()
+		require.Empty(t, started)
+		time.Sleep(time.Millisecond)
+		second := <-started
+		require.Equal(t, 4*time.Second, second.Sub(first))
+		require.False(t, a.Admit(t.Context(), "tcp", "127.0.0.1"))
+	})
+}
+
+func TestAdmissionCheckCloseIdempotent(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		started := make(chan struct{})
+		stopped := make(chan struct{})
+		a := NewAdmission(ReloadPeriodOption(time.Second), CheckOption(func(ctx context.Context) error {
+			close(started)
+			<-ctx.Done()
+			close(stopped)
+			// A misbehaving implementation may return nil after cancellation;
+			// Close must still leave the rule denied.
+			return nil
+		}))
+		<-started
+		c := a.(io.Closer)
+		done := make(chan struct{}, 2)
+		go func() { c.Close(); done <- struct{}{} }()
+		go func() { c.Close(); done <- struct{}{} }()
+		<-done
+		<-done
+		<-stopped
+		require.False(t, a.Admit(t.Context(), "tcp", "127.0.0.1"))
 	})
 }

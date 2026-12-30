@@ -17,6 +17,9 @@ type Check func(context.Context) error
 func CommandCheck(timeout time.Duration, executable string, args ...string) Check {
 	args = slices.Clone(args)
 	return func(ctx context.Context) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		if timeout <= 0 || executable == "" {
 			return errors.New("invalid admission check command or timeout")
 		}

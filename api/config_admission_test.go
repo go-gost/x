@@ -65,15 +65,32 @@ func TestAdmissionCheckReload(t *testing.T) {
 	}
 	put(`{"check":"unknown","reload":1000000000}`, http.StatusBadRequest)
 	put(`{"check":{"command":["unknown"]}}`, http.StatusBadRequest)
+	put(`{"check":"test-check","reload":0}`, http.StatusBadRequest)
+	put(`{"check":"test-check","reload":1000000000,"plugin":{"type":"http","addr":"127.0.0.1:1"}}`, http.StatusBadRequest)
+	require.Equal(t, "test-check", config.Global().Admissions[0].Check)
 	select {
 	case <-second:
 		t.Fatal("invalid update retired the active check")
 	default:
 	}
-	put(`{"whitelist":true}`, http.StatusOK)
+	// Unknown executable/arguments/timeout fields cannot override the
+	// locally registered function. The next rule must call that function.
+	put(`{"check":"test-check","reload":60000000000,"command":["unknown"],"args":["wrong"],"timeout":1}`, http.StatusOK)
 	select {
 	case <-second:
 	default:
 		t.Fatal("API update returned before the old check stopped")
+	}
+	var third chan struct{}
+	select {
+	case third = <-started:
+	case <-time.After(3 * time.Second):
+		t.Fatal("replacement did not call the registered check")
+	}
+	put(`{"whitelist":true}`, http.StatusOK)
+	select {
+	case <-third:
+	default:
+		t.Fatal("API replacement with an ordinary rule did not stop the check")
 	}
 }

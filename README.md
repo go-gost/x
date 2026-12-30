@@ -59,12 +59,19 @@ only clients in `192.0.2.0/24` can connect, and only while the check passes.
 In blacklist mode a matching address is still denied. With no matchers or
 external address sources, the check alone decides, even in whitelist mode.
 
-The rule runs the check at startup and every `reload` interval (minimum one
-second). Connections read the cached result. The rule denies access before
+The rule runs the check at startup and on its `reload` interval (minimum one
+second). Each rule has one polling goroutine and at most one in-flight check;
+if a poll overruns its interval, it waits another interval rather than catching
+up on missed ticks. Connections read the cached result and never start a check. The rule denies access before
 the first success, on error or timeout, and once the last success is one
 interval old. A fresh success restores access. Reloading a rule cancels its
-old check. Unknown names, non-positive intervals and combining a check with
-an admission plugin are configuration errors.
+old check and waits for it to return. Command checks use the local timeout;
+custom Go checks must honor context cancellation. Local command checks should
+not detach background jobs. Unknown names, duplicate rule names, non-positive
+intervals and combining a check with an admission plugin are configuration
+errors rejected before reload
+replaces running registries. A rule's check refers to locally registered code;
+it cannot supply executable arguments or a timeout via config or API.
 
 ## Component pattern
 

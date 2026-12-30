@@ -148,6 +148,7 @@ type localAdmission struct {
 	mu          sync.RWMutex    // protects matchers and lastSuccess
 	lastSuccess time.Time
 	done        chan struct{}
+	closeOnce   sync.Once
 	cancelFunc  context.CancelFunc
 	options     options
 	logger      logger.Logger
@@ -236,25 +237,30 @@ func (p *localAdmission) periodReload(ctx context.Context) error {
 	if p.done != nil {
 		defer close(p.done)
 	}
-	var ticks <-chan time.Time
+	var ticker *time.Ticker
 	if p.options.period > 0 {
-		ticker := time.NewTicker(p.options.period)
+		ticker = time.NewTicker(p.options.period)
 		defer ticker.Stop()
-		ticks = ticker.C
 	}
 
 	for {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
+		start := time.Now()
 		if err := p.reload(ctx); err != nil {
 			p.logger.Warnf("reload: %v", err)
 		}
-		if ticks == nil {
+		if ticker == nil {
 			return nil
 		}
+		// A slow check must not immediately start another subprocess to
+		// catch up on missed ticks. Keep ordinary matcher reloads unchanged.
+		if p.options.check != nil && time.Since(start) >= p.options.period {
+			ticker.Reset(p.options.period)
+		}
 		select {
-		case <-ticks:
+		case <-ticker.C:
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -282,14 +288,14 @@ func (p *localAdmission) reload(ctx context.Context) error {
 			continue
 		}
 		// Try DNS resolution as a last resort.
-		if ipAddr, _ := net.ResolveIPAddr("ip", pattern); ipAddr != nil {
-			p.logger.Debugf("resolve IP: %s -> %s", pattern, ipAddr)
-			ips = append(ips, ipAddr.IP)
+		if addrs, _ := net.DefaultResolver.LookupIPAddr(ctx, pattern); len(addrs) > 0 {
+			p.logger.Debugf("resolve IP: %s -> %s", pattern, addrs[0].IP)
+			ips = append(ips, addrs[0].IP)
 		}
 	}
 
 	var success time.Time
-	if check := p.options.check; check != nil && p.options.period > 0 {
+	if check := p.options.check; check != nil && p.options.period > 0 && ctx.Err() == nil {
 		if err := check(ctx); err == nil && ctx.Err() == nil {
 			success = time.Now()
 		}
@@ -298,6 +304,9 @@ func (p *localAdmission) reload(ctx context.Context) error {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if ctx.Err() != nil {
+		success = time.Time{}
+	}
 	p.lastSuccess = success
 	p.ipMatcher = matcher.IPMatcher(ips)
 	p.cidrMatcher = matcher.CIDRMatcher(inets)
@@ -407,22 +416,24 @@ func (p *localAdmission) matchResult(addr string) (bool, time.Time) {
 // loaders. It is safe to call after the admission controller is no
 // longer needed.
 func (p *localAdmission) Close() error {
-	p.cancelFunc()
-	if p.done != nil {
-		<-p.done
-		p.mu.Lock()
-		p.lastSuccess = time.Time{}
-		p.mu.Unlock()
-	}
-	if p.options.fileLoader != nil {
-		p.options.fileLoader.Close()
-	}
-	if p.options.redisLoader != nil {
-		p.options.redisLoader.Close()
-	}
-	if p.options.httpLoader != nil {
-		p.options.httpLoader.Close()
-	}
+	p.closeOnce.Do(func() {
+		p.cancelFunc()
+		if p.done != nil {
+			p.mu.Lock()
+			p.lastSuccess = time.Time{}
+			p.mu.Unlock()
+			<-p.done
+		}
+		if p.options.fileLoader != nil {
+			p.options.fileLoader.Close()
+		}
+		if p.options.redisLoader != nil {
+			p.options.redisLoader.Close()
+		}
+		if p.options.httpLoader != nil {
+			p.options.httpLoader.Close()
+		}
+	})
 	return nil
 }
 

@@ -37,24 +37,38 @@ type denyAll struct{}
 
 func (denyAll) Admit(context.Context, string, string, ...admission.Option) bool { return false }
 
+// ValidateCheck validates the named local check without starting any pollers.
+// Config reloads use this before changing any running registries.
+func ValidateCheck(cfg *config.AdmissionConfig) error {
+	_, err := resolveCheck(cfg)
+	return err
+}
+
+func resolveCheck(cfg *config.AdmissionConfig) (xadmission.Check, error) {
+	if cfg == nil || cfg.Check == "" {
+		return nil, nil
+	}
+	if cfg.Plugin != nil {
+		return nil, fmt.Errorf("admission check and plugin are mutually exclusive")
+	}
+	if cfg.Reload <= 0 {
+		return nil, fmt.Errorf("admission check requires a positive reload period")
+	}
+	check := registry.AdmissionCheckRegistry().Get(cfg.Check)
+	if check == nil {
+		return nil, fmt.Errorf("unknown admission check %q", cfg.Check)
+	}
+	return check, nil
+}
+
 // ParseAdmissionWithError resolves named checks only from the local registry.
 func ParseAdmissionWithError(cfg *config.AdmissionConfig) (admission.Admission, error) {
 	if cfg == nil {
 		return nil, nil
 	}
-
-	var check xadmission.Check
-	if cfg.Check != "" {
-		if cfg.Plugin != nil {
-			return nil, fmt.Errorf("admission check and plugin are mutually exclusive")
-		}
-		if cfg.Reload <= 0 {
-			return nil, fmt.Errorf("admission check requires a positive reload period")
-		}
-		check = registry.AdmissionCheckRegistry().Get(cfg.Check)
-		if check == nil {
-			return nil, fmt.Errorf("unknown admission check %q", cfg.Check)
-		}
+	check, err := resolveCheck(cfg)
+	if err != nil {
+		return nil, err
 	}
 
 	if cfg.Plugin != nil {
