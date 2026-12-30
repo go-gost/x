@@ -221,6 +221,31 @@ type localBypass struct {
 // If a reload period is configured, patterns from external loaders are
 // refreshed automatically in the background.
 func NewBypass(opts ...Option) bypass.Bypass {
+	p, ctx := newLocalBypass(opts...)
+	if p.hasLoaders() {
+		go p.periodReload(ctx)
+	} else {
+		_ = p.reload(ctx)
+	}
+	return p
+}
+
+// NewBypassWithInitialLoad waits for the first snapshot before returning.
+// On failure it closes the loaders and returns no bypass. Subsequent refreshes
+// run in the background at the configured interval.
+func NewBypassWithInitialLoad(opts ...Option) (bypass.Bypass, error) {
+	p, ctx := newLocalBypass(opts...)
+	if err := p.reload(ctx); err != nil {
+		_ = p.Close()
+		return nil, err
+	}
+	if p.options.period > 0 {
+		go p.reloadLoop(ctx)
+	}
+	return p, nil
+}
+
+func newLocalBypass(opts ...Option) (*localBypass, context.Context) {
 	var options options
 	for _, opt := range opts {
 		opt(&options)
@@ -237,13 +262,7 @@ func NewBypass(opts ...Option) bypass.Bypass {
 		p.logger = xlogger.Nop()
 	}
 
-	if p.hasLoaders() {
-		go p.periodReload(ctx)
-	} else {
-		_ = p.reload(ctx)
-	}
-
-	return p
+	return p, ctx
 }
 
 // periodReload loads patterns immediately, then periodically reloads them
@@ -254,6 +273,11 @@ func (p *localBypass) periodReload(ctx context.Context) error {
 		p.logger.Warnf("reload: %v", err)
 	}
 
+	return p.reloadLoop(ctx)
+}
+
+// reloadLoop schedules the next read one period after the initial load.
+func (p *localBypass) reloadLoop(ctx context.Context) error {
 	period := p.options.period
 	if period <= 0 {
 		return nil

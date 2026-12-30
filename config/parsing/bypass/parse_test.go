@@ -165,3 +165,22 @@ func TestList_EmptyNameReturnsNothing(t *testing.T) {
 		t.Fatal("expected empty list for empty name")
 	}
 }
+
+func TestSyncInitialLoadRequiresLocalFile(t *testing.T) {
+	file := &config.FileLoader{Path: "parse_test.go"}
+	for name, cfg := range map[string]config.BypassConfig{
+		"no file":    {},
+		"empty path": {File: &config.FileLoader{}},
+		"directory":  {File: &config.FileLoader{Path: t.TempDir()}},
+		"redis":      {File: file, Redis: &config.RedisLoader{Addr: "localhost:6379"}},
+		"http":       {File: file, HTTP: &config.HTTPLoader{URL: "http://localhost"}},
+		"plugin":     {File: file, Plugin: &config.PluginConfig{}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg.SyncInitialLoad = true
+			if bp, err := ParseBypassWithError(&cfg); err == nil || bp != nil {
+				t.Fatalf("expected invalid syncInitialLoad configuration, got %v, %v", bp, err)
+			}
+		})
+	}
+}
