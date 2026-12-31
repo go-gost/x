@@ -167,7 +167,9 @@ func (ing *localIngress) load(ctx context.Context) (rules []*ingress.Rule, err e
 				ing.logger.Warnf("file loader: %v", er)
 			}
 			for _, s := range list {
-				rules = append(rules, ing.parseLine(s))
+				if rule := ing.parseLine(s); rule != nil {
+					rules = append(rules, rule)
+				}
 			}
 		} else {
 			r, er := ing.options.fileLoader.Load(ctx)
@@ -186,7 +188,9 @@ func (ing *localIngress) load(ctx context.Context) (rules []*ingress.Rule, err e
 				ing.logger.Warnf("redis loader: %v", er)
 			}
 			for _, v := range list {
-				rules = append(rules, ing.parseLine(v))
+				if rule := ing.parseLine(v); rule != nil {
+					rules = append(rules, rule)
+				}
 			}
 		} else {
 			r, er := ing.options.redisLoader.Load(ctx)

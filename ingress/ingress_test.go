@@ -3,6 +3,8 @@ package ingress
 import (
 	"context"
 	"io"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -552,6 +554,34 @@ func TestLoadRedisLoaderAsLister(t *testing.T) {
 	rule := ing.GetRule(context.Background(), "example.com")
 	if rule == nil || rule.Endpoint != "tunnel-1" {
 		t.Fatalf("expected 'tunnel-1', got %v", rule)
+	}
+}
+
+func TestLoadListerSkipsBlankAndCommentLines(t *testing.T) {
+	lines := []string{"# public hosts", "", "example.com tunnel-1", "no-endpoint", "foo.com tunnel-2 # comment"}
+
+	filename := filepath.Join(t.TempDir(), "ingress.txt")
+	if err := os.WriteFile(filename, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, opt := range map[string]Option{
+		"file":  FileLoaderOption(loader.FileLoader(filename)),
+		"redis": RedisLoaderOption(&testLister{lines: lines}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			ing := newTestIngress(opt)
+			defer ing.Close()
+
+			for host, endpoint := range map[string]string{"example.com": "tunnel-1", "foo.com": "tunnel-2"} {
+				if rule := ing.GetRule(context.Background(), host); rule == nil || rule.Endpoint != endpoint {
+					t.Errorf("GetRule(%q) = %v, want endpoint %q", host, rule, endpoint)
+				}
+			}
+			if rule := ing.GetRule(context.Background(), "no-endpoint"); rule != nil {
+				t.Errorf("GetRule(%q) = %v, want nil", "no-endpoint", rule)
+			}
+		})
 	}
 }
 
