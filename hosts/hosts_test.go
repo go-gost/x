@@ -2,6 +2,7 @@ package hosts
 
 import (
 	"context"
+	"errors"
 	"io"
 	"net"
 	"strings"
@@ -669,5 +670,100 @@ func TestLoaderWithListerPattern(t *testing.T) {
 	_, isLister := interface{}(&testLoader{}).(loader.Lister)
 	if isLister {
 		t.Fatal("testLoader should not implement Lister")
+	}
+}
+
+// flakyLoader fails with err when it is set.
+type flakyLoader struct {
+	data string
+	err  error
+}
+
+func (l *flakyLoader) Load(_ context.Context) (io.Reader, error) {
+	if l.err != nil {
+		return nil, l.err
+	}
+	return strings.NewReader(l.data), nil
+}
+
+func (l *flakyLoader) Close() error { return nil }
+
+// flakyLister is a flakyLoader that is read through List.
+type flakyLister struct {
+	flakyLoader
+}
+
+func (l *flakyLister) List(_ context.Context) ([]string, error) {
+	if l.err != nil || l.data == "" {
+		return nil, l.err
+	}
+	return strings.Split(l.data, "\n"), nil
+}
+
+func TestReloadFailureKeepsEntries(t *testing.T) {
+	errLoad := errors.New("load failed")
+
+	file, redis := &flakyLister{}, &flakyLister{}
+	plainFile, plainRedis, http := &flakyLoader{}, &flakyLoader{}, &flakyLoader{}
+	other := &flakyLoader{}
+
+	tests := []struct {
+		name   string
+		source *flakyLoader
+		opts   []Option
+	}{
+		{"file list", &file.flakyLoader, []Option{FileLoaderOption(file), HTTPLoaderOption(other)}},
+		{"file", plainFile, []Option{FileLoaderOption(plainFile), HTTPLoaderOption(other)}},
+		{"redis list", &redis.flakyLoader, []Option{RedisLoaderOption(redis), HTTPLoaderOption(other)}},
+		{"redis", plainRedis, []Option{RedisLoaderOption(plainRedis), HTTPLoaderOption(other)}},
+		{"http", http, []Option{HTTPLoaderOption(http), FileLoaderOption(other)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			h := newTestMapper(append(tt.opts, MappingsOption([]Mapping{
+				{Hostname: "static.example", IP: net.ParseIP("192.0.2.1")},
+			}))...)
+			reload := func() {
+				t.Helper()
+				if err := h.reload(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(host, want string) {
+				t.Helper()
+				var got string
+				if ips, ok := h.Lookup(context.Background(), "ip", host); ok {
+					got = ips[0].String()
+				}
+				if got != want {
+					t.Fatalf("%s: got %q, want %q", host, got, want)
+				}
+			}
+
+			// A source that has never loaded does not hold back the others.
+			tt.source.err = errLoad
+			other.data = "10.0.1.1 other.example"
+			reload()
+			check("static.example", "192.0.2.1")
+			check("other.example", "10.0.1.1")
+			check("source.example", "")
+
+			tt.source.data, tt.source.err = "10.0.0.1 source.example", nil
+			reload()
+			check("source.example", "10.0.0.1")
+
+			// While it fails, its entries stay and the others keep updating.
+			tt.source.err = errLoad
+			other.data = "10.0.1.2 other.example"
+			reload()
+			check("static.example", "192.0.2.1")
+			check("source.example", "10.0.0.1")
+			check("other.example", "10.0.1.2")
+
+			// Emptying the source is not a failure.
+			tt.source.data, tt.source.err = "", nil
+			reload()
+			check("source.example", "")
+		})
 	}
 }

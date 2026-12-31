@@ -40,19 +40,19 @@ func ReloadPeriodOption(period time.Duration) Option {
 
 func FileLoaderOption(fileLoader loader.Loader) Option {
 	return func(opts *options) {
-		opts.fileLoader = fileLoader
+		opts.fileLoader = loader.KeepLast(fileLoader)
 	}
 }
 
 func RedisLoaderOption(redisLoader loader.Loader) Option {
 	return func(opts *options) {
-		opts.redisLoader = redisLoader
+		opts.redisLoader = loader.KeepLast(redisLoader)
 	}
 }
 
 func HTTPLoaderOption(httpLoader loader.Loader) Option {
 	return func(opts *options) {
-		opts.httpLoader = httpLoader
+		opts.httpLoader = loader.KeepLast(httpLoader)
 	}
 }
 
