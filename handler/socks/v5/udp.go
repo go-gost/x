@@ -174,17 +174,35 @@ func (h *socks5Handler) handleUDP(ctx context.Context, conn net.Conn, network st
 		WithService(h.options.Service).
 		WithBypass(h.options.Bypass).
 		WithBufferSize(h.md.udpBufferSize).
-		WithLogger(log)
-
-	go r.Run(ctx)
+		WithLogger(log).
+		WithRecoverableSendErrors()
 
 	t := time.Now()
 	log.Debugf("%s <-> %s", conn.RemoteAddr(), cc.LocalAddr())
-	io.Copy(io.Discard, conn)
+	serveAssociation(ctx, r.Run, conn, log)
 	log.WithFields(map[string]any{"duration": time.Since(t)}).
 		Debugf("%s >-< %s", conn.RemoteAddr(), cc.LocalAddr())
 
 	return nil
+}
+
+// serveAssociation keeps a UDP association alive exactly as long as both its
+// relay and its control connection: when the relay ends, closing conn tells
+// the client (RFC 1928 §7); when the client closes conn, the relay stops.
+func serveAssociation(ctx context.Context, relay func(context.Context) error, conn net.Conn, log logger.Logger) {
+	ctx, cancel := context.WithCancel(ctx)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		if err := relay(ctx); err != nil && ctx.Err() == nil {
+			log.Warnf("socks5 udp: relay ended: %v", err)
+		}
+		conn.Close()
+	}()
+
+	io.Copy(io.Discard, conn)
+	cancel()
+	<-done
 }
 
 // listenPacketInRange binds the client-facing UDP relay socket. When lo..hi is
@@ -286,7 +304,7 @@ func (c *domainResolvePacketConn) WriteTo(b []byte, addr net.Addr) (int, error) 
 			c.log.Warnf("socks5 udp: dropping datagram to %s (DNS resolution failed)", host)
 		}
 		if err == nil {
-			err = fmt.Errorf("socks5 udp: DNS resolution failed for %s", host)
+			err = fmt.Errorf("socks5 udp: DNS resolution failed for %s: %w", host, udp.ErrUnresolved)
 		}
 		return 0, err
 	}
