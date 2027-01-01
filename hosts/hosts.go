@@ -50,21 +50,21 @@ func ReloadPeriodOption(period time.Duration) Option {
 // FileLoaderOption sets a file-based loader for hosts mappings (supports both Loader and Lister).
 func FileLoaderOption(fileLoader loader.Loader) Option {
 	return func(opts *options) {
-		opts.fileLoader = fileLoader
+		opts.fileLoader = loader.KeepLast(fileLoader)
 	}
 }
 
 // RedisLoaderOption sets a Redis-based loader for hot-reloadable hosts mappings.
 func RedisLoaderOption(redisLoader loader.Loader) Option {
 	return func(opts *options) {
-		opts.redisLoader = redisLoader
+		opts.redisLoader = loader.KeepLast(redisLoader)
 	}
 }
 
 // HTTPLoaderOption sets an HTTP-based loader for hot-reloadable hosts mappings.
 func HTTPLoaderOption(httpLoader loader.Loader) Option {
 	return func(opts *options) {
-		opts.httpLoader = httpLoader
+		opts.httpLoader = loader.KeepLast(httpLoader)
 	}
 }
 

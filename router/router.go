@@ -46,21 +46,21 @@ func ReloadPeriodOption(period time.Duration) Option {
 // FileLoaderOption sets the file-based loader for route data.
 func FileLoaderOption(fileLoader loader.Loader) Option {
 	return func(opts *options) {
-		opts.fileLoader = fileLoader
+		opts.fileLoader = loader.KeepLast(fileLoader)
 	}
 }
 
 // RedisLoaderOption sets the Redis-based loader for route data.
 func RedisLoaderOption(redisLoader loader.Loader) Option {
 	return func(opts *options) {
-		opts.redisLoader = redisLoader
+		opts.redisLoader = loader.KeepLast(redisLoader)
 	}
 }
 
 // HTTPLoaderOption sets the HTTP-based loader for route data.
 func HTTPLoaderOption(httpLoader loader.Loader) Option {
 	return func(opts *options) {
-		opts.httpLoader = httpLoader
+		opts.httpLoader = loader.KeepLast(httpLoader)
 	}
 }
 

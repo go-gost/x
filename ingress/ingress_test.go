@@ -2,6 +2,7 @@ package ingress
 
 import (
 	"context"
+	"errors"
 	"io"
 	"os"
 	"path/filepath"
@@ -662,5 +663,106 @@ func TestLoaderWithListerPattern(t *testing.T) {
 	_, isLister := interface{}(&testLoader{}).(loader.Lister)
 	if isLister {
 		t.Fatal("testLoader should not implement Lister")
+	}
+}
+
+// flakyLoader fails with err when it is set.
+type flakyLoader struct {
+	data string
+	err  error
+}
+
+func (l *flakyLoader) Load(_ context.Context) (io.Reader, error) {
+	if l.err != nil {
+		return nil, l.err
+	}
+	return strings.NewReader(l.data), nil
+}
+
+func (l *flakyLoader) Close() error { return nil }
+
+// flakyLister is a flakyLoader that is read through List.
+type flakyLister struct {
+	flakyLoader
+}
+
+func (l *flakyLister) List(_ context.Context) ([]string, error) {
+	if l.err != nil || l.data == "" {
+		return nil, l.err
+	}
+	return strings.Split(l.data, "\n"), nil
+}
+
+func TestReloadFailureKeepsEntries(t *testing.T) {
+	errLoad := errors.New("load failed")
+
+	file, redis := &flakyLister{}, &flakyLister{}
+	plainFile, plainRedis, http := &flakyLoader{}, &flakyLoader{}, &flakyLoader{}
+	other := &flakyLoader{}
+
+	tests := []struct {
+		name   string
+		source *flakyLoader
+		opts   []Option
+	}{
+		{"file list", &file.flakyLoader, []Option{FileLoaderOption(file), HTTPLoaderOption(other)}},
+		{"file", plainFile, []Option{FileLoaderOption(plainFile), HTTPLoaderOption(other)}},
+		{"redis list", &redis.flakyLoader, []Option{RedisLoaderOption(redis), HTTPLoaderOption(other)}},
+		{"redis", plainRedis, []Option{RedisLoaderOption(plainRedis), HTTPLoaderOption(other)}},
+		{"http", http, []Option{HTTPLoaderOption(http), FileLoaderOption(other)}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			// Built without NewIngress, whose background reload would race with
+			// the changes to the loaders below.
+			ing := &localIngress{logger: xlogger.Nop()}
+			opts := append(tt.opts, RulesOption([]*ingress.Rule{
+				{Hostname: "static.example", Endpoint: "tunnel-0"},
+			}))
+			for _, opt := range opts {
+				opt(&ing.options)
+			}
+			reload := func() {
+				t.Helper()
+				if err := ing.reload(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			check := func(host, want string) {
+				t.Helper()
+				var got string
+				if rule := ing.GetRule(context.Background(), host); rule != nil {
+					got = rule.Endpoint
+				}
+				if got != want {
+					t.Fatalf("%s: got %q, want %q", host, got, want)
+				}
+			}
+
+			// A source that has never loaded does not hold back the others.
+			tt.source.err = errLoad
+			other.data = "other.example tunnel-3"
+			reload()
+			check("static.example", "tunnel-0")
+			check("other.example", "tunnel-3")
+			check("source.example", "")
+
+			tt.source.data, tt.source.err = "source.example tunnel-1", nil
+			reload()
+			check("source.example", "tunnel-1")
+
+			// While it fails, its entries stay and the others keep updating.
+			tt.source.err = errLoad
+			other.data = "other.example tunnel-4"
+			reload()
+			check("static.example", "tunnel-0")
+			check("source.example", "tunnel-1")
+			check("other.example", "tunnel-4")
+
+			// Emptying the source is not a failure.
+			tt.source.data, tt.source.err = "", nil
+			reload()
+			check("source.example", "")
+		})
 	}
 }
