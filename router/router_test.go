@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"io"
 	"net"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"time"
@@ -422,6 +424,34 @@ func TestNewRouter_FileLoaderLister(t *testing.T) {
 	}
 	if route.Gateway != "10.0.0.1" {
 		t.Errorf("Gateway = %q", route.Gateway)
+	}
+}
+
+func TestNewRouter_ListerSkipsBlankAndCommentLines(t *testing.T) {
+	lines := []string{"# office routes", "", "10.0.0.0/8 192.168.1.1", "no-gateway", "172.16.0.0/12 10.0.0.1 # comment"}
+
+	filename := filepath.Join(t.TempDir(), "routes.txt")
+	if err := os.WriteFile(filename, []byte(strings.Join(lines, "\n")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for name, opt := range map[string]Option{
+		"file":  FileLoaderOption(loader.FileLoader(filename)),
+		"redis": RedisLoaderOption(&mockLister{lines: lines}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := NewRouter(opt, LoggerOption(xlogger.Nop()))
+			defer closeRouter(r)
+
+			// The second route is only reached by walking past the skipped lines.
+			route := r.GetRoute(context.Background(), "172.20.0.1")
+			if route == nil || route.Gateway != "10.0.0.1" {
+				t.Errorf("GetRoute() = %v, want gateway 10.0.0.1", route)
+			}
+			if route := r.GetRoute(context.Background(), "192.0.2.1"); route != nil {
+				t.Errorf("GetRoute() = %v, want nil", route)
+			}
+		})
 	}
 }
 

@@ -176,7 +176,9 @@ func (p *localRouter) load(ctx context.Context) (routes []*router.Route, err err
 				p.options.logger.Warnf("file loader: %v", er)
 			}
 			for _, s := range list {
-				routes = append(routes, p.parseLine(s))
+				if route := p.parseLine(s); route != nil {
+					routes = append(routes, route)
+				}
 			}
 		} else {
 			fr, er := p.options.fileLoader.Load(ctx)
@@ -199,7 +201,9 @@ func (p *localRouter) load(ctx context.Context) (routes []*router.Route, err err
 				p.options.logger.Warnf("redis loader: %v", er)
 			}
 			for _, v := range list {
-				routes = append(routes, p.parseLine(v))
+				if route := p.parseLine(v); route != nil {
+					routes = append(routes, route)
+				}
 			}
 		} else {
 			r, er := p.options.redisLoader.Load(ctx)
