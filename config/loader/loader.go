@@ -95,6 +95,9 @@ func (l *loader) loadWithStatus(cfg *config.Config) (bool, error) {
 	if err := cfg.ValidateAutherReferences(); err != nil {
 		return false, err
 	}
+	if err := validateAdmissions(cfg.Admissions); err != nil {
+		return false, err
+	}
 
 	logCfg := cfg.Log
 	if logCfg == nil {
@@ -141,6 +144,58 @@ func unregisterAll[T any](r reg.Registry[T]) {
 	}
 }
 
+// Validate admission names and check references without creating controllers or
+// changing registries. The caller can leave every running rule untouched on
+// an early error (including duplicate names and checks later in the list).
+func validateAdmissions(configs []*config.AdmissionConfig) error {
+	names := make(map[string]struct{}, len(configs))
+	for _, c := range configs {
+		if c == nil || c.Name == "" {
+			continue
+		}
+		if _, ok := names[c.Name]; ok {
+			return fmt.Errorf("duplicate admission %q", c.Name)
+		}
+		names[c.Name] = struct{}{}
+		if err := admission_parser.ValidateCheck(c); err != nil {
+			return fmt.Errorf("admission %q: %w", c.Name, err)
+		}
+	}
+	return nil
+}
+
+// Resolve all local checks before retiring the current admissions. Only
+// controllers successfully handed to the registry may keep polling.
+func registerAdmissions(configs []*config.AdmissionConfig) error {
+	var pending []named[admission.Admission]
+	defer func() {
+		for _, entry := range pending {
+			if closer, ok := entry.v.(io.Closer); ok {
+				closer.Close()
+			}
+		}
+	}()
+	for _, c := range configs {
+		if c == nil || c.Name == "" {
+			continue
+		}
+		a, err := admission_parser.ParseAdmissionWithError(c)
+		if err != nil {
+			return fmt.Errorf("admission %q: %w", c.Name, err)
+		}
+		pending = append(pending, named[admission.Admission]{c.Name, dashboard.WrapAdmission(c.Name, a)})
+	}
+	r := registry.AdmissionRegistry()
+	unregisterAll(r)
+	for len(pending) > 0 {
+		if err := r.Register(pending[0].name, pending[0].v); err != nil {
+			return err
+		}
+		pending = pending[1:]
+	}
+	return nil
+}
+
 // register parses config sections and registers them into the global
 // registries. Groups are processed in dependency order: leaf components
 // first, then hops, chains, and finally services. This ensures that
@@ -177,14 +232,8 @@ func register(cfg *config.Config) error {
 		}
 	}
 
-	{
-		var entries []named[admission.Admission]
-		for _, c := range cfg.Admissions {
-			entries = append(entries, named[admission.Admission]{c.Name, dashboard.WrapAdmission(c.Name, admission_parser.ParseAdmission(c))})
-		}
-		if err := registerGroup(entries, registry.AdmissionRegistry()); err != nil {
-			return err
-		}
+	if err := registerAdmissions(cfg.Admissions); err != nil {
+		return err
 	}
 
 	{

@@ -61,6 +61,8 @@ type options struct {
 	// A value <= 0 disables periodic reload (load once at startup).
 	period time.Duration
 
+	check Check
+
 	// logger is used for debug and warning messages.
 	// Falls back to a no-op logger if nil.
 	logger logger.Logger
@@ -89,12 +91,19 @@ func MatchersOption(matchers []string) Option {
 	}
 }
 
-// ReloadPeriodOption sets the interval for automatically reloading
-// patterns from external loaders (file, Redis, HTTP). A value <= 0
-// disables periodic reloading.
+// ReloadPeriodOption sets the interval for reloading address patterns and
+// running an optional check. A value <= 0 disables periodic reloading.
 func ReloadPeriodOption(period time.Duration) Option {
 	return func(opts *options) {
 		opts.period = period
+	}
+}
+
+// CheckOption requires a fresh successful check in addition to any address
+// policy. Set a positive reload period to schedule checks.
+func CheckOption(check Check) Option {
+	return func(opts *options) {
+		opts.check = check
 	}
 }
 
@@ -136,7 +145,10 @@ func LoggerOption(logger logger.Logger) Option {
 type localAdmission struct {
 	ipMatcher   matcher.Matcher // matches individual IP addresses
 	cidrMatcher matcher.Matcher // matches CIDR network ranges
-	mu          sync.RWMutex    // protects ipMatcher and cidrMatcher
+	mu          sync.RWMutex    // protects matchers and lastSuccess
+	lastSuccess time.Time
+	done        chan struct{}
+	closeOnce   sync.Once
 	cancelFunc  context.CancelFunc
 	options     options
 	logger      logger.Logger
@@ -154,6 +166,9 @@ func NewAdmission(opts ...Option) admission.Admission {
 	for _, opt := range opts {
 		opt(&options)
 	}
+	if options.period > 0 && options.period < time.Second {
+		options.period = time.Second
+	}
 
 	ctx, cancel := context.WithCancel(context.Background())
 	p := &localAdmission{
@@ -167,6 +182,9 @@ func NewAdmission(opts ...Option) admission.Admission {
 		p.logger = xlogger.Nop()
 	}
 
+	if options.check != nil {
+		p.done = make(chan struct{})
+	}
 	go p.periodReload(ctx)
 
 	return p
@@ -182,9 +200,9 @@ func NewAdmission(opts ...Option) admission.Admission {
 //	Blacklist (whitelist=false): admit if NOT matched
 //	Whitelist (whitelist=true):  admit only if matched
 //
-// An empty address or a nil receiver always returns true.
+// With a check alone the last check result decides, even in whitelist mode.
 func (p *localAdmission) Admit(ctx context.Context, network, addr string, opts ...admission.Option) bool {
-	if addr == "" || p == nil {
+	if p == nil || (addr == "" && p.options.check == nil) {
 		return true
 	}
 
@@ -193,7 +211,16 @@ func (p *localAdmission) Admit(ctx context.Context, network, addr string, opts .
 		addr = host
 	}
 
-	matched := p.matched(addr)
+	matched, last := p.matchResult(addr)
+	if p.options.check != nil {
+		if last.IsZero() || !fresh(last, time.Now(), p.options.period) {
+			return false
+		}
+		if len(p.options.matchers) == 0 && p.options.fileLoader == nil &&
+			p.options.redisLoader == nil && p.options.httpLoader == nil {
+			return true
+		}
+	}
 
 	b := !p.options.whitelist && !matched ||
 		p.options.whitelist && matched
@@ -207,26 +234,33 @@ func (p *localAdmission) Admit(ctx context.Context, network, addr string, opts .
 // periodReload triggers an immediate reload, then — if a positive period
 // is configured — reloads on each tick. It exits when ctx is cancelled.
 func (p *localAdmission) periodReload(ctx context.Context) error {
-	if err := p.reload(ctx); err != nil {
-		p.logger.Warnf("reload: %v", err)
+	if p.done != nil {
+		defer close(p.done)
 	}
-
-	period := p.options.period
-	if period <= 0 {
-		return nil
+	var ticker *time.Ticker
+	if p.options.period > 0 {
+		ticker = time.NewTicker(p.options.period)
+		defer ticker.Stop()
 	}
-	if period < time.Second {
-		period = time.Second
-	}
-	ticker := time.NewTicker(period)
-	defer ticker.Stop()
 
 	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		start := time.Now()
+		if err := p.reload(ctx); err != nil {
+			p.logger.Warnf("reload: %v", err)
+		}
+		if ticker == nil {
+			return nil
+		}
+		// A slow check must not immediately start another subprocess to
+		// catch up on missed ticks. Keep ordinary matcher reloads unchanged.
+		if p.options.check != nil && time.Since(start) >= p.options.period {
+			ticker.Reset(p.options.period)
+		}
 		select {
 		case <-ticker.C:
-			if err := p.reload(ctx); err != nil {
-				p.logger.Warnf("reload: %v", err)
-			}
 		case <-ctx.Done():
 			return ctx.Err()
 		}
@@ -254,15 +288,26 @@ func (p *localAdmission) reload(ctx context.Context) error {
 			continue
 		}
 		// Try DNS resolution as a last resort.
-		if ipAddr, _ := net.ResolveIPAddr("ip", pattern); ipAddr != nil {
-			p.logger.Debugf("resolve IP: %s -> %s", pattern, ipAddr)
-			ips = append(ips, ipAddr.IP)
+		if addrs, _ := net.DefaultResolver.LookupIPAddr(ctx, pattern); len(addrs) > 0 {
+			p.logger.Debugf("resolve IP: %s -> %s", pattern, addrs[0].IP)
+			ips = append(ips, addrs[0].IP)
+		}
+	}
+
+	var success time.Time
+	if check := p.options.check; check != nil && p.options.period > 0 && ctx.Err() == nil {
+		if err := check(ctx); err == nil && ctx.Err() == nil {
+			success = time.Now()
 		}
 	}
 
 	p.mu.Lock()
 	defer p.mu.Unlock()
 
+	if ctx.Err() != nil {
+		success = time.Time{}
+	}
+	p.lastSuccess = success
 	p.ipMatcher = matcher.IPMatcher(ips)
 	p.cidrMatcher = matcher.CIDRMatcher(inets)
 
@@ -354,30 +399,41 @@ func (p *localAdmission) parseLine(s string) string {
 	return strings.TrimSpace(s)
 }
 
-// matched returns true if addr is matched by either the IP or CIDR
-// matcher. Caller must hold at least a read lock.
 func (p *localAdmission) matched(addr string) bool {
+	matched, _ := p.matchResult(addr)
+	return matched
+}
+
+// Read the address policy and check result from the same reload.
+func (p *localAdmission) matchResult(addr string) (bool, time.Time) {
 	p.mu.RLock()
 	defer p.mu.RUnlock()
 
-	return p.ipMatcher.Match(addr) ||
-		p.cidrMatcher.Match(addr)
+	return p.ipMatcher.Match(addr) || p.cidrMatcher.Match(addr), p.lastSuccess
 }
 
 // Close stops the background reload goroutine and closes all external
 // loaders. It is safe to call after the admission controller is no
 // longer needed.
 func (p *localAdmission) Close() error {
-	p.cancelFunc()
-	if p.options.fileLoader != nil {
-		p.options.fileLoader.Close()
-	}
-	if p.options.redisLoader != nil {
-		p.options.redisLoader.Close()
-	}
-	if p.options.httpLoader != nil {
-		p.options.httpLoader.Close()
-	}
+	p.closeOnce.Do(func() {
+		p.cancelFunc()
+		if p.done != nil {
+			p.mu.Lock()
+			p.lastSuccess = time.Time{}
+			p.mu.Unlock()
+			<-p.done
+		}
+		if p.options.fileLoader != nil {
+			p.options.fileLoader.Close()
+		}
+		if p.options.redisLoader != nil {
+			p.options.redisLoader.Close()
+		}
+		if p.options.httpLoader != nil {
+			p.options.httpLoader.Close()
+		}
+	})
 	return nil
 }
 

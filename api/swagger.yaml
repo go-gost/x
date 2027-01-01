@@ -4,6 +4,10 @@ consumes:
 definitions:
     AdmissionConfig:
         properties:
+            check:
+                description: Check names a locally registered check run at the reload interval.
+                type: string
+                x-go-name: Check
             file:
                 $ref: '#/definitions/FileLoader'
             http:
